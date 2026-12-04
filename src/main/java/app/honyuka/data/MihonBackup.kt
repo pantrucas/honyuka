@@ -157,7 +157,10 @@ internal class ProtoReader(private val data: ByteArray) {
         when (wireType) {
             0 -> rawVarint()
             1 -> pos += 8
-            2 -> pos += rawVarint().toInt()
+            2 -> {
+                val length = rawVarint().toInt()
+                pos += length
+            }
             5 -> pos += 4
             else -> error("Unsupported wire type $wireType")
         }
