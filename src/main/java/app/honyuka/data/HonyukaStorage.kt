@@ -231,6 +231,92 @@ class HonyukaStorage(
         return file.renameTo(backupName)
     }
 
+    /** Newest Mihon automatic backup (`autobackup/*.tachibk`), or null when there is none. */
+    fun latestMihonBackup(): Uri? {
+        val treeUri = preferences.rootUri() ?: return null
+        val dir = listChildren(treeUri, DocumentsContract.getTreeDocumentId(treeUri))
+            .firstOrNull { it.name == AUTOBACKUP_DIR && it.isDirectory } ?: return null
+        val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, dir.documentId)
+        val projection = arrayOf(
+            DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+            DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+            DocumentsContract.Document.COLUMN_LAST_MODIFIED,
+        )
+        var best: Pair<String, Long>? = null
+        context.contentResolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
+            while (cursor.moveToNext()) {
+                val id = cursor.getString(0) ?: continue
+                val name = cursor.getString(1) ?: continue
+                if (!name.endsWith(".tachibk")) continue
+                val modified = cursor.getLong(2)
+                if (best == null || modified > best!!.second) best = id to modified
+            }
+        }
+        return best?.let { DocumentsContract.buildDocumentUriUsingTree(treeUri, it.first) }
+    }
+
+    /**
+     * Deletes translated chapters (`local/<manga> (Honyuka)/*.cbz`) that Mihon marks as read,
+     * following the user's Mihon "Delete after reading" setting: with N slots the N most
+     * recent read chapters stay (N = 1 is "second-to-last read chapter"). Bookmarked chapters
+     * are kept, like Mihon does. The original download of each deleted chapter goes too
+     * (otherwise it would look untranslated and be translated again); the translation JSON
+     * in `translations/` is kept.
+     *
+     * @return "folder/file" of every translated chapter deleted.
+     */
+    fun deleteReadTranslatedChapters(state: MihonReadState): List<String> {
+        val keep = state.removeAfterReadSlots
+        if (keep < 0) return emptyList()
+        val treeUri = preferences.rootUri() ?: return emptyList()
+        val rootChildren = listChildren(treeUri, DocumentsContract.getTreeDocumentId(treeUri))
+        val localRoot = rootChildren.firstOrNull { it.name == LOCAL_SOURCE_DIR && it.isDirectory }
+            ?: return emptyList()
+        val downloadsDir = rootChildren.firstOrNull { it.name == DOWNLOADS_DIR && it.isDirectory }
+        val deleted = mutableListOf<String>()
+
+        for (folder in listChildren(treeUri, localRoot.documentId)) {
+            if (!folder.isDirectory || !folder.name.endsWith(LOCAL_SUFFIX)) continue
+            val known = state.localChapters[folder.name] ?: continue
+            val readChapters = known.filter { it.read }
+                .sortedWith(compareByDescending<MihonReadState.LocalChapter> { it.number }
+                    .thenComparator { a, b -> naturalCompare(b.fileName, a.fileName) })
+            val doomed = readChapters.drop(keep).filterNot { it.bookmarked }.map { it.fileName }.toSet()
+            if (doomed.isEmpty()) continue
+
+            val files = listChildren(treeUri, folder.documentId)
+                .filter { !it.isDirectory && it.name in doomed && it.name.endsWith(".cbz") }
+            if (files.isEmpty()) continue
+            val originals = downloadsDir?.let { originalsFor(treeUri, it, folder.name) }.orEmpty()
+
+            for (file in files) {
+                if (!deleteDocument(file.uri)) continue
+                deleted += "${folder.name}/${file.name}"
+                val base = file.name.removeSuffix(".cbz")
+                originals.filter { original ->
+                    val originalBase = original.name.removeSuffix(".cbz")
+                    localChapterFileNames(originalBase).first() == file.name ||
+                        original.name == "$base$TRANSLATED_SUFFIX.cbz"
+                }.forEach { deleteDocument(it.uri) }
+            }
+        }
+        if (deleted.isNotEmpty()) Log.i(TAG, "Deleted read translated chapters: $deleted")
+        return deleted
+    }
+
+    /** Every chapter in `downloads/<source>/<manga>/` whose translations go to [localFolderName]. */
+    private fun originalsFor(treeUri: Uri, downloadsDir: DocEntry, localFolderName: String): List<DocEntry> =
+        listChildren(treeUri, downloadsDir.documentId)
+            .filter { it.isDirectory }
+            .flatMap { source -> listChildren(treeUri, source.documentId).filter { it.isDirectory } }
+            .filter { localMangaDirName(it.name) == localFolderName }
+            .flatMap { manga -> listChildren(treeUri, manga.documentId) }
+            .filter { !it.name.startsWith(".") && (it.isDirectory || it.name.endsWith(".cbz")) }
+
+    private fun deleteDocument(uri: Uri): Boolean = runCatching {
+        DocumentsContract.deleteDocument(context.contentResolver, uri)
+    }.onFailure { Log.w(TAG, "Could not delete $uri", it) }.getOrDefault(false)
+
     /** Names/terms glossary shared by every chapter of [mangaName] (app-private storage). */
     fun readGlossary(mangaName: String): MutableMap<String, String> {
         val file = glossaryFile(mangaName)
@@ -413,7 +499,7 @@ class HonyukaStorage(
             lowered.endsWith(".avif")
     }
 
-    private fun localMangaDirName(mangaName: String): String = buildValidFilename("$mangaName (Honyuka)")
+    private fun localMangaDirName(mangaName: String): String = buildValidFilename("$mangaName$LOCAL_SUFFIX")
 
     /** Current export name first, then the `_translated` name used by older builds. */
     private fun localChapterFileNames(chapterBaseName: String): List<String> {
@@ -457,6 +543,8 @@ class HonyukaStorage(
         val SOURCE_LANGUAGE_REGEX = Regex("""\(([A-Za-z]{2,3})(?:-[A-Za-z0-9]+)?\)\s*$""")
         const val DOWNLOADS_DIR = "downloads"
         const val LOCAL_SOURCE_DIR = "local"
+        const val LOCAL_SUFFIX = " (Honyuka)"
+        const val AUTOBACKUP_DIR = "autobackup"
         const val TRANSLATIONS_DIR = "translations"
         const val BACKUPS_DIR = "__honyuka_backup__"
         const val TRANSLATED_SUFFIX = "_translated"

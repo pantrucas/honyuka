@@ -90,6 +90,7 @@ class AutoTranslateWorker(
             Log.i(TAG, "Skipped: a translation is already running")
             return Result.success()
         }
+        withContext(Dispatchers.IO) { ReadChapterCleanup.run(applicationContext, preferences) }
         val optedIn = preferences.autoTranslateMangas()
         if (optedIn.isEmpty()) {
             record("No manga has auto-translate turned on", notify = false)

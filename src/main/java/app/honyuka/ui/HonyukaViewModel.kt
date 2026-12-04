@@ -23,6 +23,7 @@ import app.honyuka.model.SourceLanguage
 import app.honyuka.model.TargetLanguage
 import app.honyuka.model.TranslationEngine
 import app.honyuka.service.AutoTranslateScheduler
+import app.honyuka.service.ReadChapterCleanup
 import app.honyuka.service.AutoTranslateWorker
 import app.honyuka.service.TranslationService
 import app.honyuka.service.UpstreamChecker
@@ -443,7 +444,10 @@ class HonyukaViewModel(
                 )
             }
             runCatching {
-                withContext(Dispatchers.IO) { scanChapters() }
+                withContext(Dispatchers.IO) {
+                    ReadChapterCleanup.run(appContext, preferences)
+                    scanChapters()
+                }
             }.onSuccess { chapters ->
                 _state.update {
                     it.copy(
