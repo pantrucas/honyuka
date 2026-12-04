@@ -4,7 +4,7 @@ import java.io.InputStream
 import java.util.zip.GZIPInputStream
 
 /**
- * What Honyuka needs from one of Mihon's automatic backups (`autobackup/*.tachibk`):
+ * What Honyuka needs from one of Mihon's automatic backups (the `autobackup` folder (`.tachibk` files)):
  * which translated chapters (Local Source, `local/<manga> (Honyuka)/`) were read, and the
  * user's "Delete after reading" setting.
  *

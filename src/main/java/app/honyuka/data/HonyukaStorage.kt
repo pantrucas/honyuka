@@ -231,7 +231,7 @@ class HonyukaStorage(
         return file.renameTo(backupName)
     }
 
-    /** Newest Mihon automatic backup (`autobackup/*.tachibk`), or null when there is none. */
+    /** Newest Mihon automatic backup (the `autobackup` folder (`.tachibk` files)), or null when there is none. */
     fun latestMihonBackup(): Uri? {
         val treeUri = preferences.rootUri() ?: return null
         val dir = listChildren(treeUri, DocumentsContract.getTreeDocumentId(treeUri))
@@ -256,7 +256,7 @@ class HonyukaStorage(
     }
 
     /**
-     * Deletes translated chapters (`local/<manga> (Honyuka)/*.cbz`) that Mihon marks as read,
+     * Deletes translated chapters (`.cbz` files in `local/<manga> (Honyuka)/`) that Mihon marks as read,
      * following the user's Mihon "Delete after reading" setting: with N slots the N most
      * recent read chapters stay (N = 1 is "second-to-last read chapter"). Bookmarked chapters
      * are kept, like Mihon does. The original download of each deleted chapter goes too
