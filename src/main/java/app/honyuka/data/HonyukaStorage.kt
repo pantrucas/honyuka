@@ -265,7 +265,7 @@ class HonyukaStorage(
      *
      * @return "folder/file" of every translated chapter deleted.
      */
-    fun deleteReadTranslatedChapters(state: MihonReadState): List<String> {
+    internal fun deleteReadTranslatedChapters(state: MihonReadState): List<String> {
         val keep = state.removeAfterReadSlots
         if (keep < 0) return emptyList()
         val treeUri = preferences.rootUri() ?: return emptyList()
