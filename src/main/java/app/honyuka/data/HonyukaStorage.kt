@@ -382,6 +382,64 @@ class HonyukaStorage(
         }
     }
 
+    // ── Claude via Claude Code (fork) ──────────────────────────────────────
+    // The app leaves a request in `honyuka-claude/pedidos/`; the runner in Termux
+    // (/root/cuentas/honyuka.js) translates the sidecar JSON in place, writes its progress to
+    // `estado/` and, when done, a note in `listos/`. The app then checks and exports the chapter.
+
+    /** One file name per chapter, the same in every Claude folder. */
+    fun claudeFileName(chapter: ChapterEntry): String =
+        "${buildValidFilename("${chapter.sourceName}__${chapter.mangaName}__${chapter.chapterBaseName}")}.json"
+
+    /** Paths relative to the storage root, as the runner sees them: sidecar JSON and original pages. */
+    fun claudePaths(chapter: ChapterEntry, chapterDocument: DocumentFile): Pair<String, String> =
+        "$TRANSLATIONS_DIR/${chapter.sourceName}/${chapter.mangaName}/${buildValidFilename(chapter.chapterBaseName)}.json" to
+            "$DOWNLOADS_DIR/${chapter.sourceName}/${chapter.mangaName}/${chapterDocument.name ?: chapter.chapterBaseName}"
+
+    fun writeClaudeRequest(chapter: ChapterEntry, json: String) {
+        val dir = requireNotNull(claudeDirectory(CLAUDE_REQUESTS, create = true)) { "Unable to create the Claude folder." }
+        val name = claudeFileName(chapter)
+        dir.fastFindFile(name)?.delete()
+        // Removes an old "done" note and status so the new request starts clean.
+        claudeDirectory(CLAUDE_DONE, create = false)?.fastFindFile(name)?.delete()
+        claudeDirectory(CLAUDE_STATUS, create = false)?.fastFindFile(name)?.delete()
+        val file = requireNotNull(dir.createFile("application/json", name)) { "Unable to create the Claude request." }
+        context.contentResolver.openOutputStream(file.uri, "wt").use { output ->
+            requireNotNull(output) { "Unable to write the Claude request." }
+            output.write(json.toByteArray())
+        }
+    }
+
+    /** Names of the chapter files in one Claude folder ([CLAUDE_REQUESTS], [CLAUDE_DONE], [CLAUDE_STATUS]). */
+    fun claudeNames(folder: String): Set<String> {
+        val treeUri = preferences.rootUri() ?: return emptySet()
+        val dir = claudeDirectory(folder, create = false) ?: return emptySet()
+        return runCatching {
+            listChildren(treeUri, DocumentsContract.getDocumentId(dir.uri))
+                .filter { !it.isDirectory && it.name.endsWith(".json") }
+                .map { it.name }
+                .toSet()
+        }.getOrDefault(emptySet())
+    }
+
+    fun readClaudeFile(folder: String, name: String): String? = runCatching {
+        val file = claudeDirectory(folder, create = false)?.fastFindFile(name) ?: return null
+        context.contentResolver.openInputStream(file.uri)?.use { it.bufferedReader(Charsets.UTF_8).readText() }
+    }.getOrNull()
+
+    fun deleteClaudeFiles(chapter: ChapterEntry) {
+        val name = claudeFileName(chapter)
+        for (folder in listOf(CLAUDE_REQUESTS, CLAUDE_DONE, CLAUDE_STATUS)) {
+            runCatching { claudeDirectory(folder, create = false)?.fastFindFile(name)?.delete() }
+        }
+    }
+
+    private fun claudeDirectory(folder: String, create: Boolean): DocumentFile? {
+        val root = rootDirectory() ?: return null
+        val base = root.fastFindFile(CLAUDE_DIR) ?: if (create) root.createDirectory(CLAUDE_DIR) else null
+        return base?.let { it.fastFindFile(folder) ?: if (create) it.createDirectory(folder) else null }
+    }
+
     private fun rootDirectory(): DocumentFile? {
         val rootUri = preferences.rootUri() ?: return null
         return DocumentFile.fromTreeUri(context, rootUri)
@@ -538,17 +596,21 @@ class HonyukaStorage(
         return value.substring(0, end)
     }
 
-    private companion object {
-        const val TAG = "HonyukaStorage"
-        val SOURCE_LANGUAGE_REGEX = Regex("""\(([A-Za-z]{2,3})(?:-[A-Za-z0-9]+)?\)\s*$""")
-        const val DOWNLOADS_DIR = "downloads"
-        const val LOCAL_SOURCE_DIR = "local"
-        const val LOCAL_SUFFIX = " (Honyuka)"
-        const val AUTOBACKUP_DIR = "autobackup"
-        const val TRANSLATIONS_DIR = "translations"
-        const val BACKUPS_DIR = "__honyuka_backup__"
-        const val TRANSLATED_SUFFIX = "_translated"
-        const val MAX_FILE_NAME_BYTES = 240
+    companion object {
+        const val CLAUDE_DIR = "honyuka-claude"
+        const val CLAUDE_REQUESTS = "pedidos"
+        const val CLAUDE_DONE = "listos"
+        const val CLAUDE_STATUS = "estado"
+        private const val TAG = "HonyukaStorage"
+        private val SOURCE_LANGUAGE_REGEX = Regex("""\(([A-Za-z]{2,3})(?:-[A-Za-z0-9]+)?\)\s*$""")
+        private const val DOWNLOADS_DIR = "downloads"
+        private const val LOCAL_SOURCE_DIR = "local"
+        private const val LOCAL_SUFFIX = " (Honyuka)"
+        private const val AUTOBACKUP_DIR = "autobackup"
+        private const val TRANSLATIONS_DIR = "translations"
+        private const val BACKUPS_DIR = "__honyuka_backup__"
+        private const val TRANSLATED_SUFFIX = "_translated"
+        private const val MAX_FILE_NAME_BYTES = 240
     }
 }
 

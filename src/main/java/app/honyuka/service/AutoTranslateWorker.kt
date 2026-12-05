@@ -37,19 +37,23 @@ object AutoTranslateScheduler {
     private const val PERIODIC = "auto-translate"
     private const val CONTINUE = "auto-translate-continue"
 
+    /** WorkManager's minimum period. */
+    const val PERIOD_MINUTES = 15L
+
     private fun constraints() = Constraints.Builder()
         .setRequiredNetworkType(NetworkType.CONNECTED)
         .setRequiresBatteryNotLow(true)
         .build()
 
-    /** Turns the every-12-hours run on or off. Safe to call on every app start. */
+    /** Turns the every-15-minutes check on or off. Safe to call on every app start. */
     fun apply(context: Context, enabled: Boolean) {
         val wm = WorkManager.getInstance(context)
         if (enabled) {
-            val request = PeriodicWorkRequestBuilder<AutoTranslateWorker>(12, TimeUnit.HOURS)
+            val request = PeriodicWorkRequestBuilder<AutoTranslateWorker>(PERIOD_MINUTES, TimeUnit.MINUTES)
                 .setConstraints(constraints())
                 .build()
-            wm.enqueueUniquePeriodicWork(PERIODIC, ExistingPeriodicWorkPolicy.KEEP, request)
+            // UPDATE (not KEEP) so phones that still have the old 12-hour schedule switch over.
+            wm.enqueueUniquePeriodicWork(PERIODIC, ExistingPeriodicWorkPolicy.UPDATE, request)
         } else {
             wm.cancelUniqueWork(PERIODIC)
             wm.cancelUniqueWork(CONTINUE)
@@ -91,6 +95,9 @@ class AutoTranslateWorker(
             return Result.success()
         }
         withContext(Dispatchers.IO) { ReadChapterCleanup.run(applicationContext, preferences) }
+        // Chapters Claude Code finished since the last check.
+        runCatching { ClaudeInbox.collect(applicationContext) }
+            .onFailure { Log.w(TAG, "Claude results not collected", it) }
         val optedIn = preferences.autoTranslateMangas()
         if (optedIn.isEmpty()) {
             record("No manga has auto-translate turned on", notify = false)
@@ -114,14 +121,17 @@ class AutoTranslateWorker(
             )
         }
 
-        // Forget failures older than 11 h so they are retried on the next 12 h run, but
-        // not by the immediate follow-up runs (which would loop on the same broken chapter).
+        // Forget failures older than an hour so they are retried then, but not by the
+        // immediate follow-up runs (which would loop on the same broken chapter).
         val failures = preferences.autoFailures()
             .filterValues { startedAt - it < FAILURE_RETRY_AFTER_MS }
             .toMutableMap()
 
+        // Already waiting for Claude Code: don't OCR or queue them again.
+        val queued = withContext(Dispatchers.IO) { storage.claudeNames(HonyukaStorage.CLAUDE_REQUESTS) }
         val pending = chapters.filter { chapter ->
             !chapter.translated &&
+                storage.claudeFileName(chapter) !in queued &&
                 "${chapter.sourceName}/${chapter.mangaName}" in optedIn &&
                 chapter.storageKey !in failures
         }
@@ -133,6 +143,7 @@ class AutoTranslateWorker(
 
         val translator = ChapterTranslator(applicationContext)
         val done = mutableListOf<ChapterEntry>()
+        val sent = mutableListOf<ChapterEntry>()
         val warnings = mutableListOf<String>()
         var failure: String? = null
         var fatal = false
@@ -156,6 +167,10 @@ class AutoTranslateWorker(
                     requireConfirmation = false,
                     failIfNothingTranslated = true,
                 ) { _, _, _ -> }
+                if (outcome is ChapterRunOutcome.SentToClaude) {
+                    sent += chapter
+                    failures.remove(chapter.storageKey)
+                }
                 if (outcome is ChapterRunOutcome.Completed) {
                     done += chapter
                     failures.remove(chapter.storageKey)
@@ -197,6 +212,10 @@ class AutoTranslateWorker(
 
         val text = buildString {
             append(summary(done, failure, leftover && !fatal))
+            if (sent.isNotEmpty()) {
+                append("\nEnviados a Claude: ")
+                append(sent.joinToString(", ") { "${it.mangaName} ${shortChapterName(it.chapterDisplayName)}" })
+            }
             if (warnings.isNotEmpty()) append("\n").append(warnings.joinToString("\n"))
         }
         record(text, notify = done.isNotEmpty() || failure != null)
@@ -229,56 +248,59 @@ class AutoTranslateWorker(
         if (leftover) append(" (more pending, continuing shortly)")
     }
 
-    private fun record(text: String, notify: Boolean) {
-        val time = SimpleDateFormat("d MMM HH:mm", Locale.getDefault()).format(Date())
-        preferences.saveLastAutoRun("$time — $text")
-        lastRun.value = "$time — $text"
-        if (notify) notifyUser(text)
-    }
-
-    private fun notifyUser(text: String) {
-        val nm = applicationContext.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        if (nm.getNotificationChannel(CHANNEL_ID) == null) {
-            nm.createNotificationChannel(
-                NotificationChannel(CHANNEL_ID, "Auto-translate", NotificationManager.IMPORTANCE_DEFAULT).apply {
-                    description = "Results of the automatic translation of new chapters"
-                },
-            )
-        }
-        val open = PendingIntent.getActivity(
-            applicationContext,
-            1,
-            Intent(applicationContext, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-        )
-        val title = text.lineSequence().first().substringBefore(" — ").substringBefore(":")
-        val notification = NotificationCompat.Builder(applicationContext, CHANNEL_ID)
-            .setSmallIcon(R.drawable.ic_notification)
-            .setContentTitle(title)
-            .setContentText(text.lineSequence().first())
-            .setStyle(NotificationCompat.BigTextStyle().bigText(text))
-            .setContentIntent(open)
-            .setAutoCancel(true)
-            .build()
-        try {
-            nm.notify(NOTIFICATION_ID, notification)
-        } catch (e: SecurityException) {
-            Log.w(TAG, "Notification permission missing", e)
-        }
-    }
+    private fun record(text: String, notify: Boolean) = record(applicationContext, text, notify)
 
     companion object {
         private const val TAG = "HonyukaAuto"
         private const val CHANNEL_ID = "honyuka_auto"
         private const val NOTIFICATION_ID = 43
         private const val TIME_BUDGET_MS = 7 * 60 * 1000L
-        private const val FAILURE_RETRY_AFTER_MS = 11 * 60 * 60 * 1000L
+        private const val FAILURE_RETRY_AFTER_MS = 60 * 60 * 1000L
 
         /** True while an automatic run is translating (manual runs wait for it). */
         val running = MutableStateFlow(false)
 
         /** Latest summary, so an open Settings screen refreshes by itself. */
         val lastRun = MutableStateFlow<String?>(null)
+
+        /** Saves [text] as the last automatic result and, if asked, shows it as a notification. */
+        fun record(context: Context, text: String, notify: Boolean) {
+            val time = SimpleDateFormat("d MMM HH:mm", Locale.getDefault()).format(Date())
+            HonyukaPreferences(context).saveLastAutoRun("$time — $text")
+            lastRun.value = "$time — $text"
+            if (notify) notifyUser(context, text)
+        }
+
+        private fun notifyUser(applicationContext: Context, text: String) {
+            val nm = applicationContext.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            if (nm.getNotificationChannel(CHANNEL_ID) == null) {
+                nm.createNotificationChannel(
+                    NotificationChannel(CHANNEL_ID, "Auto-translate", NotificationManager.IMPORTANCE_DEFAULT).apply {
+                        description = "Results of the automatic translation of new chapters"
+                    },
+                )
+            }
+            val open = PendingIntent.getActivity(
+                applicationContext,
+                1,
+                Intent(applicationContext, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+            val title = text.lineSequence().first().substringBefore(" — ").substringBefore(":")
+            val notification = NotificationCompat.Builder(applicationContext, CHANNEL_ID)
+                .setSmallIcon(R.drawable.ic_notification)
+                .setContentTitle(title)
+                .setContentText(text.lineSequence().first())
+                .setStyle(NotificationCompat.BigTextStyle().bigText(text))
+                .setContentIntent(open)
+                .setAutoCancel(true)
+                .build()
+            try {
+                nm.notify(NOTIFICATION_ID, notification)
+            } catch (e: SecurityException) {
+                Log.w(TAG, "Notification permission missing", e)
+            }
+        }
 
         /** "Kimetsu_Ch. 172" → "Ch. 172"-ish short label for notifications. */
         fun shortChapterName(name: String): String {

@@ -64,6 +64,11 @@ enum class TranslationEngine(
     DEEPL("DeepL API", "High-quality API translation; requires internet", requiresApiKey = true),
     GOOGLE_TRANSLATE("Google Translate", "Fast web translation"),
     MLKIT("ML Kit Offline", "On-device fallback"),
+    CLAUDE(
+        "Claude",
+        "Claude mira cada página (vía Claude Code en Termux, con tus cuentas). " +
+            "El capítulo queda en cola y aparece traducido a los pocos minutos.",
+    ),
 }
 
 enum class GeminiModelPreset(
@@ -200,6 +205,10 @@ data class HonyukaUiState(
     val filterSourcesByLanguage: Boolean = true,
     val googleFallback: Boolean = false,
     val reviewPages: Boolean = true,
+    val claudeModel: String = "claude-opus-5-5",
+    val claudeEffort: String = "xhigh",
+    /** Claude queue status per chapter file name (see HonyukaStorage.claudeFileName). */
+    val claudeStatus: Map<String, String> = emptyMap(),
     val chapters: List<ChapterEntry> = emptyList(),
     val activeJob: ActiveJob? = null,
     val activeChapterKey: String? = null,

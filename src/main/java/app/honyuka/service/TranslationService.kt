@@ -160,6 +160,11 @@ class TranslationService : Service() {
                         putExtra(EXTRA_BLOCK_COUNT, outcome.blocks)
                     })
                 }
+                is ChapterRunOutcome.SentToClaude -> {
+                    val text = "$SENT_TO_CLAUDE: aparecerá traducido en unos minutos."
+                    showResult("Enviado a Claude", "${chapter.chapterDisplayName}: $text")
+                    broadcastResult(chapter, success = true, warning = text)
+                }
                 is ChapterRunOutcome.Completed -> {
                     val warning = outcome.warning
                     if (warning == null) {
@@ -312,6 +317,7 @@ class TranslationService : Service() {
 
         const val ACTION_PROGRESS = "app.honyuka.TRANSLATION_PROGRESS"
         const val ACTION_RESULT = "app.honyuka.TRANSLATION_RESULT"
+        const val SENT_TO_CLAUDE = "Enviado a Claude"
         const val ACTION_REQUIRE_CONFIRMATION = "app.honyuka.TRANSLATION_REQUIRE_CONFIRMATION"
         const val ACTION_STOP = "app.honyuka.TRANSLATION_STOP"
 

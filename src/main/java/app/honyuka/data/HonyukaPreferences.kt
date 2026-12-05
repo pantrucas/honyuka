@@ -138,6 +138,22 @@ class HonyukaPreferences(context: Context) {
         prefs.edit().putBoolean(KEY_GOOGLE_FALLBACK, enabled).apply()
     }
 
+    // ── Claude via Claude Code (fork) ──────────────────────────────────────
+
+    fun claudeModel(): String =
+        prefs.getString(KEY_CLAUDE_MODEL, null)?.trim()?.takeIf { it.isNotEmpty() } ?: DEFAULT_CLAUDE_MODEL
+
+    fun saveClaudeModel(model: String) {
+        prefs.edit().putString(KEY_CLAUDE_MODEL, model.trim()).apply()
+    }
+
+    fun claudeEffort(): String =
+        prefs.getString(KEY_CLAUDE_EFFORT, null)?.takeIf { it.isNotBlank() } ?: DEFAULT_CLAUDE_EFFORT
+
+    fun saveClaudeEffort(effort: String) {
+        prefs.edit().putString(KEY_CLAUDE_EFFORT, effort).apply()
+    }
+
     // ── Auto-translate (fork) ──────────────────────────────────────────────
 
     /** "sourceName/mangaName" keys of mangas the user opted in to auto-translate. Empty by default. */
@@ -256,6 +272,10 @@ class HonyukaPreferences(context: Context) {
         const val KEY_GOOGLE_FALLBACK = "google_fallback"
         const val KEY_REVIEW_PAGES = "review_pages"
         const val KEY_AUTO_MANGAS = "auto_translate_mangas"
+        const val KEY_CLAUDE_MODEL = "claude_model"
+        const val KEY_CLAUDE_EFFORT = "claude_effort"
+        const val DEFAULT_CLAUDE_MODEL = "claude-opus-5-5"
+        const val DEFAULT_CLAUDE_EFFORT = "xhigh"
         const val KEY_AUTO_ENABLED = "auto_translate_enabled"
         const val KEY_AUTO_LAST_RUN = "auto_translate_last_run"
         const val KEY_AUTO_FAILURES = "auto_translate_failures"

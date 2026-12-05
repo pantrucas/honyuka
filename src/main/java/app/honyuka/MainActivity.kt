@@ -260,12 +260,12 @@ private fun HonyukaApp(
                             val manga = selectedManga!!
                             val autoOn = "${manga.sourceName}/${manga.name}" in state.autoTranslateMangas
                             SelectableRow(
-                                title = "Auto-translate this manga",
+                                title = "Suscrito a este manga",
                                 subtitle = when {
-                                    !autoOn -> "Off. Turn on to translate its new chapters automatically."
+                                    !autoOn -> "No. Actívalo para traducir sus capítulos nuevos apenas se descarguen."
                                     state.autoTranslateEnabled ->
-                                        "On. New chapters are translated in the background every 12 hours."
-                                    else -> "On, but the 12-hour schedule is off — enable it in Settings → Automatic."
+                                        "Sí. Los capítulos nuevos se traducen solos (se revisa cada 15 min)."
+                                    else -> "Sí, pero la revisión automática está apagada: actívala en Settings → Automatic."
                                 },
                                 selected = autoOn,
                                 onClick = { viewModel.toggleAutoTranslateManga(manga.sourceName, manga.name) },
@@ -283,6 +283,7 @@ private fun HonyukaApp(
                                 chapter = chapter,
                                 enabled = !state.isBusy,
                                 isRunning = state.activeChapterKey == chapter.storageKey,
+                                claudeStatus = state.claudeStatus[viewModel.claudeFileName(chapter)],
                                 onTranslate = { viewModel.translateChapter(chapter) },
                                 onRerender = { viewModel.reRenderChapter(chapter) },
                                 onFromScratch = { viewModel.translateChapter(chapter, fromScratch = true) },
@@ -398,10 +399,10 @@ private fun SettingsScreen(
         item {
             SettingsSection("Automatic", "じどう") {
                 SelectableRow(
-                    title = "Auto-translate new chapters every 12 hours",
-                    subtitle = "Only mangas where you turned on \"Auto-translate this manga\" " +
-                        "(${state.autoTranslateMangas.size} now). Needs internet and enough battery; " +
-                        "uses the same translator settings as a manual run.",
+                    title = "Traducir capítulos nuevos (revisa cada 15 min)",
+                    subtitle = "Solo los mangas a los que te suscribiste " +
+                        "(${state.autoTranslateMangas.size} ahora). Necesita internet y batería suficiente; " +
+                        "usa el mismo traductor que eliges abajo.",
                     selected = state.autoTranslateEnabled,
                     onClick = { viewModel.onAutoTranslateEnabledChanged(!state.autoTranslateEnabled) },
                 )
@@ -530,6 +531,7 @@ private fun SettingsScreen(
 
         when (state.translationEngine) {
             TranslationEngine.GEMINI -> item { GeminiSettings(state, viewModel) }
+            TranslationEngine.CLAUDE -> item { ClaudeSettings(state, viewModel) }
             TranslationEngine.ON_DEVICE -> item { OnDeviceSettings(state, viewModel) }
             TranslationEngine.DEEPL -> item {
                 SettingsSection("DeepL", "かぎ") {
@@ -619,6 +621,36 @@ private fun GeminiSettings(state: HonyukaUiState, viewModel: HonyukaViewModel) {
                 "wrong gender and typos. Uses about one extra request per 4 pages.",
             selected = state.reviewPages,
             onClick = { viewModel.onReviewPagesChanged(!state.reviewPages) },
+        )
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ClaudeSettings(state: HonyukaUiState, viewModel: HonyukaViewModel) {
+    val c = Kawaii.colors
+    val models = listOf("Opus 5.5" to "claude-opus-5-5", "Fable 5.2" to "claude-fable-5-2", "Sonnet 5.5" to "claude-sonnet-5-5")
+    val efforts = listOf("low", "medium", "high", "xhigh", "max")
+    SettingsSection("Claude", "クロード") {
+        Text("Modelo", style = MaterialTheme.typography.labelLarge, color = c.textSoft)
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            models.forEach { (label, id) ->
+                KawaiiChip(label, selected = state.claudeModel == id, onClick = { viewModel.onClaudeModelChanged(id) })
+            }
+        }
+        KawaiiTextField(state.claudeModel, viewModel::onClaudeModelChanged, "Nombre del modelo")
+        Text("Esfuerzo", style = MaterialTheme.typography.labelLarge, color = c.textSoft)
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            efforts.forEach { effort ->
+                KawaiiChip(effort, selected = state.claudeEffort == effort, onClick = { viewModel.onClaudeEffortChanged(effort) }, accent = c.sora)
+            }
+        }
+        Text(
+            "Lo hace Claude Code en Termux con tus cuentas: primero la común y, si se le acaba el cupo, " +
+                "la personal (Fable siempre va en la personal). Si las dos están sin cupo, espera y reintenta solo. " +
+                "El chat de Claude tiene que estar abierto en Termux.",
+            style = MaterialTheme.typography.bodySmall,
+            color = c.textSoft,
         )
     }
 }
@@ -825,7 +857,7 @@ private fun MangaCard(
                     StatusChip("${manga.chapters.size} chapters", good = false)
                     val translatedCount = manga.chapters.count { it.translated }
                     if (translatedCount > 0) StatusChip("$translatedCount translated", good = true)
-                    if (autoTranslate) StatusChip("Auto ⟳", good = true)
+                    if (autoTranslate) StatusChip("Suscrito ⟳", good = true)
                 }
             }
             Icon(Icons.Outlined.ChevronRight, contentDescription = null, tint = c.textFaint)
@@ -884,6 +916,7 @@ private fun ChapterCard(
     chapter: ChapterEntry,
     enabled: Boolean,
     isRunning: Boolean,
+    claudeStatus: String?,
     onTranslate: () -> Unit,
     onRerender: () -> Unit,
     onFromScratch: () -> Unit,
@@ -901,6 +934,15 @@ private fun ChapterCard(
                 )
             }
             StatusChip(if (chapter.translated) "Translated ✓" else "New", good = chapter.translated)
+        }
+        claudeStatus?.let { status ->
+            Text(
+                status,
+                style = MaterialTheme.typography.bodySmall,
+                color = if (": error" in status) c.danger else c.textSoft,
+                maxLines = 3,
+                overflow = TextOverflow.Ellipsis,
+            )
         }
         FlowRow(
             horizontalArrangement = Arrangement.spacedBy(8.dp),

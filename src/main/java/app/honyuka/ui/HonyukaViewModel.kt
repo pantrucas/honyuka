@@ -23,6 +23,7 @@ import app.honyuka.model.SourceLanguage
 import app.honyuka.model.TargetLanguage
 import app.honyuka.model.TranslationEngine
 import app.honyuka.service.AutoTranslateScheduler
+import app.honyuka.service.ClaudeInbox
 import app.honyuka.service.ReadChapterCleanup
 import app.honyuka.service.AutoTranslateWorker
 import app.honyuka.service.TranslationService
@@ -69,6 +70,8 @@ class HonyukaViewModel(
             filterSourcesByLanguage = preferences.filterSourcesByLanguage(),
             googleFallback = preferences.googleFallback(),
             reviewPages = preferences.reviewPages(),
+            claudeModel = preferences.claudeModel(),
+            claudeEffort = preferences.claudeEffort(),
             autoTranslateMangas = preferences.autoTranslateMangas(),
             autoTranslateEnabled = preferences.autoTranslateEnabled(),
             lastAutoRun = preferences.lastAutoRun(),
@@ -99,20 +102,32 @@ class HonyukaViewModel(
             val storageKey = intent.getStringExtra(TranslationService.EXTRA_STORAGE_KEY).orEmpty()
 
             if (success) {
+                val sentToClaude = warning?.startsWith(TranslationService.SENT_TO_CLAUDE) == true
                 Toast.makeText(
                     appContext,
-                    if (warning == null) "Translation completed" else "Translation completed with warnings",
+                    when {
+                        sentToClaude -> warning!!
+                        warning == null -> "Translation completed"
+                        else -> "Translation completed with warnings"
+                    },
                     Toast.LENGTH_LONG,
                 ).show()
                 viewModelScope.launch {
-                    val chapters = withContext(Dispatchers.IO) { scanChapters() }
+                    val (chapters, claudeStatus) = withContext(Dispatchers.IO) {
+                        scanChapters() to ClaudeInbox.statuses(storage)
+                    }
                     _state.update {
                         it.copy(
                             chapters = chapters,
+                            claudeStatus = claudeStatus,
                             isBusy = false,
                             activeChapterKey = null,
                             activeJob = ActiveJob(
-                                if (warning == null) "Completed" else "Completed with warnings",
+                                when {
+                                    sentToClaude -> "Sent to Claude"
+                                    warning == null -> "Completed"
+                                    else -> "Completed with warnings"
+                                },
                                 "Translation saved for $storageKey",
                                 1f,
                             ),
@@ -332,12 +347,12 @@ class HonyukaViewModel(
 
     fun runAutoTranslateNow() {
         if (state.value.autoTranslateMangas.isEmpty()) {
-            val message = "Turn on \"Auto-translate this manga\" in at least one manga first."
+            val message = "Suscríbete al menos a un manga primero (\"Suscrito a este manga\")."
             Toast.makeText(appContext, message, Toast.LENGTH_LONG).show()
             return
         }
         AutoTranslateScheduler.runNow(appContext)
-        Toast.makeText(appContext, "Auto-translate will start in the background (needs internet).", Toast.LENGTH_LONG).show()
+        Toast.makeText(appContext, "La revisión de capítulos nuevos empieza en segundo plano (necesita internet).", Toast.LENGTH_LONG).show()
     }
 
     fun checkUpstreamNow() {
@@ -373,6 +388,18 @@ class HonyukaViewModel(
     fun onTranslationEngineSelected(engine: TranslationEngine) {
         preferences.saveTranslationEngine(engine)
         _state.update { it.copy(translationEngine = engine) }
+    }
+
+    fun claudeFileName(chapter: ChapterEntry): String = storage.claudeFileName(chapter)
+
+    fun onClaudeModelChanged(model: String) {
+        preferences.saveClaudeModel(model)
+        _state.update { it.copy(claudeModel = model) }
+    }
+
+    fun onClaudeEffortChanged(effort: String) {
+        preferences.saveClaudeEffort(effort)
+        _state.update { it.copy(claudeEffort = effort) }
     }
 
     fun onGeminiModelNameChanged(modelName: String) {
@@ -446,12 +473,17 @@ class HonyukaViewModel(
             runCatching {
                 withContext(Dispatchers.IO) {
                     ReadChapterCleanup.run(appContext, preferences)
-                    scanChapters()
+                    scanChapters() to ClaudeInbox.statuses(storage)
                 }
-            }.onSuccess { chapters ->
+            }.onSuccess { (chapters, claudeStatus) ->
+                if (claudeStatus.isNotEmpty()) {
+                    ClaudeInbox.schedulePoll(appContext)
+                    if (claudeStatus.values.any { it.startsWith("Claude: listo") }) collectClaude()
+                }
                 _state.update {
                     it.copy(
                         chapters = chapters,
+                        claudeStatus = claudeStatus,
                         hasCompatibleRoot = storage.hasCompatibleRoot(),
                         isBusy = false,
                         activeJob = null,
@@ -474,6 +506,15 @@ class HonyukaViewModel(
                 }
                 Log.e(TAG, "Refresh failed", error)
             }
+        }
+    }
+
+    /** Finishes the chapters Claude Code delivered, then shows them in the list. */
+    private fun collectClaude() {
+        if (TranslationService.runStatus.value != null || AutoTranslateWorker.running.value) return
+        viewModelScope.launch {
+            val finished = runCatching { ClaudeInbox.collect(appContext) }.getOrDefault(emptyList())
+            if (finished.isNotEmpty()) refresh()
         }
     }
 

@@ -21,6 +21,14 @@ import app.honyuka.translation.TranslationStop
 import app.honyuka.translation.TranslationPipeline
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonObject
 
 /** Everything a translation run needs besides the chapter itself. */
 data class TranslationSettings(
@@ -65,6 +73,9 @@ sealed interface ChapterRunOutcome {
 
     /** Gemini run that needs the user's OK before spending [chunks] requests. */
     data class NeedsConfirmation(val chunks: Int, val blocks: Int) : ChapterRunOutcome
+
+    /** OCR done and the chapter queued for Claude Code; [ClaudeInbox] finishes it later. */
+    data object SentToClaude : ChapterRunOutcome
 }
 
 /**
@@ -94,6 +105,11 @@ class ChapterTranslator(private val context: Context) {
         val chapterDocument = withContext(Dispatchers.IO) {
             storage.resolveOriginalChapterDocument(chapter)
         } ?: error("Unable to open chapter ${chapter.chapterDisplayName}")
+
+        val claude = settings.engine == TranslationEngine.CLAUDE && !rerenderOnly && !reviewOnly
+        if (claude && !fromScratch && storage.claudeFileName(chapter) in storage.claudeNames(HonyukaStorage.CLAUDE_DONE)) {
+            return finishFromClaude(chapter, onProgress)
+        }
 
         if (fromScratch && !rerenderOnly && !reviewOnly) {
             // Keep the old result as `.json.bak`; the run below then redoes OCR and translation.
@@ -132,6 +148,12 @@ class ChapterTranslator(private val context: Context) {
 
             val needsTranslation = translations!!.values.any { page ->
                 page.blocks.any { it.needsTranslation() }
+            }
+
+            if (needsTranslation && claude) {
+                onProgress("Sending to Claude", chapter.chapterDisplayName, 0.9f)
+                withContext(Dispatchers.IO) { queueForClaude(chapter, chapterDocument, settings) }
+                return ChapterRunOutcome.SentToClaude
             }
 
             if (needsTranslation) {
@@ -239,6 +261,94 @@ class ChapterTranslator(private val context: Context) {
             warning = warnings.joinToString("\n").ifBlank { null },
             untranslatedBlocks = untranslated,
             totalBlocks = translations.values.sumOf { it.blocks.size },
+        )
+    }
+
+    /** Leaves a request for the Claude Code runner in Termux (see HonyukaStorage, Claude section). */
+    private fun queueForClaude(
+        chapter: ChapterEntry,
+        chapterDocument: androidx.documentfile.provider.DocumentFile,
+        settings: TranslationSettings,
+    ) {
+        val (jsonPath, pagesPath) = storage.claudePaths(chapter, chapterDocument)
+        val glossary = storage.readGlossary(chapter.mangaName)
+        val request = buildJsonObject {
+            put("version", 1)
+            put("clave", chapter.storageKey)
+            put("fuente", chapter.sourceName)
+            put("manga", chapter.mangaName)
+            put("capitulo", chapter.chapterDisplayName)
+            put("json", jsonPath)
+            put("paginas", pagesPath)
+            put("modelo", preferences.claudeModel())
+            put("esfuerzo", preferences.claudeEffort())
+            put("origen", settings.sourceLanguage.label)
+            put("destino", GeminiVisionEngine.targetDescription(settings.targetLanguage))
+            put("contexto", storage.readMangaContext(chapter.mangaName))
+            putJsonObject("glosario") { glossary.forEach { (source, target) -> put(source, target) } }
+            put("t", System.currentTimeMillis())
+        }
+        storage.writeClaudeRequest(chapter, request.toString())
+        ClaudeInbox.schedulePoll(context)
+    }
+
+    /**
+     * Claude Code already wrote the translation into the sidecar: learn the names and characters
+     * it found, run the free leftover check and export the chapter like any other run.
+     */
+    suspend fun finishFromClaude(
+        chapter: ChapterEntry,
+        onProgress: (title: String, detail: String, progress: Float) -> Unit = { _, _, _ -> },
+    ): ChapterRunOutcome.Completed {
+        val settings = TranslationSettings.fromPreferences(preferences, chapter)
+        val chapterDocument = withContext(Dispatchers.IO) {
+            storage.resolveOriginalChapterDocument(chapter)
+        } ?: error("Unable to open chapter ${chapter.chapterDisplayName}")
+        val note = withContext(Dispatchers.IO) {
+            storage.readClaudeFile(HonyukaStorage.CLAUDE_DONE, storage.claudeFileName(chapter))
+        }?.let { text -> runCatching { Json.parseToJsonElement(text).jsonObject }.getOrNull() }
+        val translations = withContext(Dispatchers.IO) { storage.readTranslation(chapter) }
+            ?.toMutableMap()
+            ?: error("Claude finished ${chapter.chapterDisplayName} but its translation file is missing.")
+
+        withContext(Dispatchers.IO) {
+            fun list(key: String) = runCatching {
+                note?.get(key)?.jsonArray?.mapNotNull { it.jsonPrimitive.contentOrNull?.trim() }
+            }.getOrNull().orEmpty()
+            val glossary = storage.readGlossary(chapter.mangaName)
+            list("names").forEach { entry ->
+                val source = entry.substringBefore(" = ", "").trim()
+                val target = entry.substringAfter(" = ", "").trim()
+                if (source.isNotEmpty() && target.isNotEmpty() && source !in glossary) glossary[source] = target
+            }
+            storage.writeGlossary(chapter.mangaName, glossary)
+            storage.writeMangaContext(
+                chapter.mangaName,
+                MangaContext.mergeCharacters(storage.readMangaContext(chapter.mangaName), list("characters")),
+            )
+        }
+
+        checkLeftovers(chapter, chapterDocument, settings, translations, onProgress)
+        val untranslated = translations.values.sumOf { page -> page.blocks.count { it.needsTranslation() } }
+        val total = translations.values.sumOf { it.blocks.size }
+
+        onProgress("Rendering chapter", "Writing pages to the Local Source", 0.97f)
+        val model = note?.get("modelo")?.jsonPrimitive?.contentOrNull
+        exporter.exportToLocalSource(
+            chapter = chapter,
+            translations = translations,
+            translatorLabel = if (model != null) "Claude ($model)" else "Claude",
+            targetLanguage = settings.targetLanguage,
+        )
+        withContext(Dispatchers.IO) { storage.deleteClaudeFiles(chapter) }
+        return ChapterRunOutcome.Completed(
+            warning = if (untranslated > 0) {
+                "$untranslated of $total bubbles are still in the original language. Tap Retry to redo only those."
+            } else {
+                null
+            },
+            untranslatedBlocks = untranslated,
+            totalBlocks = total,
         )
     }
 

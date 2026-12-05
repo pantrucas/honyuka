@@ -622,6 +622,8 @@ private fun createTranslationEngine(
         )
         TranslationEngine.GOOGLE_TRANSLATE -> GoogleTranslateWebEngine(sourceLanguage, targetLanguage)
         TranslationEngine.MLKIT -> MlKitTranslationEngine(sourceLanguage, targetLanguage)
+        // Claude runs outside the app (ChapterTranslator queues a request for Claude Code).
+        TranslationEngine.CLAUDE -> error("Claude translates through Claude Code, not inside the app.")
     }
 }
 
