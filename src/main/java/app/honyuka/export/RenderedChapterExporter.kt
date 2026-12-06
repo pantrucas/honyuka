@@ -667,13 +667,28 @@ class RenderedChapterExporter(
      * translation uses the bubble's width instead of the few lines OCR happened to read.
      */
     private fun bubblePlacementRect(block: TranslationBlock, bubble: Bubble): RectF {
+        val margin = max(3f, originalGlyphHeight(block) * 0.35f)
+        // OCR boxes sometimes poke past the bubble's outline (a slanted or spiky edge). Grow from
+        // the middle of the text instead, so the box stays inside the bubble and the text does
+        // not cover the outline. If that box comes out much smaller than the text, keep the old way.
+        val cx = (block.x + block.width / 2f).roundToInt()
+        val cy = (block.y + block.height / 2f).roundToInt()
+        if (bubble.contains(cx, cy)) {
+            val seed = max(2, (originalGlyphHeight(block) / 2f).roundToInt())
+            val fromMiddle = bubble.growInside(cx - seed, cy - seed, cx + seed, cy + seed)
+            val inner = RectF(fromMiddle[0] + margin, fromMiddle[1] + margin, fromMiddle[2] - margin, fromMiddle[3] - margin)
+            if (inner.width() > 0f && inner.height() > 0f &&
+                inner.width() * inner.height() >= block.width * block.height * 0.4f
+            ) {
+                return inner
+            }
+        }
         val grown = bubble.growInside(
             block.x.toInt(),
             block.y.toInt(),
             (block.x + block.width).roundToInt(),
             (block.y + block.height).roundToInt(),
         )
-        val margin = max(3f, originalGlyphHeight(block) * 0.35f)
         val inner = RectF(grown[0] + margin, grown[1] + margin, grown[2] - margin, grown[3] - margin)
         return RectF(
             min(inner.left, block.x),
@@ -872,6 +887,8 @@ class RenderedChapterExporter(
         canvas: Canvas,
         plan: RenderedBlockPlan,
     ) {
+        // Inside a bubble the paper was already repainted; an extra box would only cover its outline.
+        if (plan.bubble != null) return
         canvas.save()
         canvas.rotate(plan.angle, plan.pivotX, plan.pivotY)
 

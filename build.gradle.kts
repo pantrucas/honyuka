@@ -14,8 +14,8 @@ android {
         applicationId = "app.honyuka.turbo"
         minSdk = 26
         targetSdk = 35
-        versionCode = 20
-        versionName = "0.6.1-turbo"
+        versionCode = 21
+        versionName = "0.6.2-turbo"
 
         // LiteRT-LM ships arm64 native code only; keeps the APK small.
         ndk {
