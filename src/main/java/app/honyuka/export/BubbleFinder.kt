@@ -95,6 +95,10 @@ internal class Bubble(
  *
  * Gives up (returns null) for text drawn over artwork, on dark or textured backgrounds,
  * and for open bubbles that leak into the page: then the old box-based cleanup is used.
+ *
+ * A light area that runs off the page edge is accepted only when everything dark it
+ * encloses sits next to some text on the page: that is a bubble cut by the page border
+ * (or two touching bubbles with a small gap), not a white sky or costume around a drawing.
  */
 internal object BubbleFinder {
     /** Bubble paper is at least this light (0–255). */
@@ -111,6 +115,9 @@ internal object BubbleFinder {
     /** Shapes inside the bubble taller than this many letter heights are drawings, not text. */
     private const val MAX_TEXT_HEIGHT_IN_GLYPHS = 2.5f
 
+    /** Share of the enclosed dark pixels that must lie next to text when the area touches the page edge. */
+    private const val EDGE_MIN_TEXT_SHARE = 0.95f
+
     fun luminance(bitmap: Bitmap): IntArray {
         val pixels = IntArray(bitmap.width * bitmap.height)
         bitmap.getPixels(pixels, 0, bitmap.width, 0, 0, bitmap.width, bitmap.height)
@@ -125,6 +132,8 @@ internal object BubbleFinder {
      * @param lum page luminance from [luminance]
      * @param x0 text box, page pixels
      * @param glyph height of one original letter, page pixels
+     * @param textBoxes every text box on the page as [left, top, right, bottom], already
+     *   widened a little (see [textBoxesOf]); needed to accept areas touching the page edge
      */
     fun find(
         lum: IntArray,
@@ -135,6 +144,7 @@ internal object BubbleFinder {
         x1: Float,
         y1: Float,
         glyph: Float,
+        textBoxes: List<FloatArray> = emptyList(),
     ): Bubble? {
         val maxArea = (pageWidth.toLong() * pageHeight * MAX_PAGE_SHARE).toInt()
         val seen = BooleanArray(pageWidth * pageHeight)
@@ -185,8 +195,10 @@ internal object BubbleFinder {
         val width = maxX - minX + 1
         val height = maxY - minY + 1
         if (width > pageWidth * MAX_WIDTH_SHARE || height > pageHeight * MAX_HEIGHT_SHARE) return null
-        // Touching the page edge means the light area runs off the page (gutter, sky…).
-        if (minX <= 0 || minY <= 0 || maxX >= pageWidth - 1 || maxY >= pageHeight - 1) return null
+        // Touching the page edge: a bubble cut by the border, or a light area running off the
+        // page (gutter, sky…). Decided below, once we know what the area encloses.
+        val touchesEdge = minX <= 0 || minY <= 0 || maxX >= pageWidth - 1 || maxY >= pageHeight - 1
+        if (touchesEdge && textBoxes.isEmpty()) return null
 
         val fill = BooleanArray(width * height)
         for (y in 0 until height) {
@@ -229,6 +241,7 @@ internal object BubbleFinder {
             if (inside[i]) insideCount++
         }
         if (insideCount < width * height * MIN_FILL_RATIO) return null
+        if (touchesEdge && !enclosesOnlyText(fill, outside, width, height, minX, minY, textBoxes)) return null
 
         // Enclosed shapes taller than a few letters are drawings inside the bubble: keep them.
         val art = BooleanArray(width * height)
@@ -275,6 +288,40 @@ internal object BubbleFinder {
         }
         return Bubble(minX, minY, width, height, inside, paint)
     }
+
+    /** True when (nearly) all dark shapes enclosed by the light area lie inside some text box. */
+    private fun enclosesOnlyText(
+        fill: BooleanArray,
+        outside: BooleanArray,
+        width: Int,
+        height: Int,
+        left: Int,
+        top: Int,
+        textBoxes: List<FloatArray>,
+    ): Boolean {
+        val boxes = textBoxes.filter { box ->
+            box[2] >= left && box[0] <= left + width && box[3] >= top && box[1] <= top + height
+        }
+        var enclosed = 0
+        var nearText = 0
+        for (y in 0 until height) {
+            val py = (top + y).toFloat()
+            for (x in 0 until width) {
+                val i = y * width + x
+                if (fill[i] || outside[i]) continue
+                enclosed++
+                val px = (left + x).toFloat()
+                if (boxes.any { px >= it[0] && px <= it[2] && py >= it[1] && py <= it[3] }) nearText++
+            }
+        }
+        return enclosed > 0 && nearText >= enclosed * EDGE_MIN_TEXT_SHARE
+    }
+}
+
+/** Text boxes of a page widened by one letter height, as [BubbleFinder.find] expects them. */
+internal fun textBoxesOf(blocks: List<TranslationBlock>): List<FloatArray> = blocks.map { block ->
+    val pad = letterHeight(block)
+    floatArrayOf(block.x - pad, block.y - pad, block.x + block.width + pad, block.y + block.height + pad)
 }
 
 /** Height of one original capital letter, robust to a tiny first symbol such as "…". */
@@ -299,6 +346,8 @@ internal class BubbleCache(
     private val lum: IntArray,
     private val pageWidth: Int,
     private val pageHeight: Int,
+    /** All text on the page ([textBoxesOf]); lets bubbles cut by the page edge be found. */
+    private val textBoxes: List<FloatArray> = emptyList(),
 ) {
     private val found = mutableListOf<Bubble>()
     private val misses = HashSet<List<Float>>()
@@ -310,7 +359,7 @@ internal class BubbleCache(
         val key = listOf(block.x, block.y, x1, y1)
         if (key in misses) return null
         val bubble = runCatching {
-            BubbleFinder.find(lum, pageWidth, pageHeight, block.x, block.y, x1, y1, letterHeight(block))
+            BubbleFinder.find(lum, pageWidth, pageHeight, block.x, block.y, x1, y1, letterHeight(block), textBoxes)
         }.getOrNull()?.takeIf { it.holds(block.x, block.y, x1, y1) }
         if (bubble == null) misses += key else found += bubble
         return bubble

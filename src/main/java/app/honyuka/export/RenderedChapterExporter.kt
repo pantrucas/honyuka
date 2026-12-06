@@ -59,6 +59,10 @@ class RenderedChapterExporter(
         const val TEXT_COLLISION_PADDING_PX = 6f
         const val LIGHT_REGION_LUMINANCE_THRESHOLD = 220
         const val PRECISE_MASK_PADDING_PX = 2
+
+        /** Outside the OCR box, dark shapes bigger than this (in letter heights) are drawing, not text. */
+        const val LETTER_MAX_HEIGHT_IN_GLYPHS = 1.8f
+        const val LETTER_MAX_WIDTH_IN_GLYPHS = 6f
         const val MIN_BALANCE_WIDTH_PX = 40
         const val BALANCE_WIDTH_STEP_PX = 4
         const val SOFT_OVERLAY_STEPS = 5
@@ -383,7 +387,12 @@ class RenderedChapterExporter(
         val outputFormat = outputFormatForPage(pageName)
         try {
             val canvas = Canvas(bitmap)
-            val bubbles = BubbleCache(BubbleFinder.luminance(bitmap), bitmap.width, bitmap.height)
+            val bubbles = BubbleCache(
+                BubbleFinder.luminance(bitmap),
+                bitmap.width,
+                bitmap.height,
+                textBoxesOf(translation.blocks),
+            )
             // Sound effects kept as drawn and lines not translated yet must survive bubble cleanup.
             val protectedRects = translation.blocks
                 .filter { it.mode == TranslationBlock.MODE_KEEP || it.needsTranslation() }
@@ -528,7 +537,7 @@ class RenderedChapterExporter(
         val regionStyle = sampleRegionStyle(sampleBitmap, cleanupRect)
         if (block.translation.isBlank()) {
             // Its words were moved into a neighbouring bubble: erase only.
-            return cleanupOnlyPlan(cleanupRect, regionStyle, block).copy(bubble = bubble)
+            return cleanupOnlyPlan(cleanupRect, regionStyle, block).copy(bubble = bubble, textRect = blockRect(block))
         }
 
         val placementRect = bubble?.let { bubblePlacementRect(block, it) } ?: buildPlacementRect(block)
@@ -553,7 +562,7 @@ class RenderedChapterExporter(
                     placementRect = placementRect.shifted(dx, dy),
                     textScale = textScale,
                     style = regionStyle,
-                ).copy(bubble = bubble)
+                ).copy(bubble = bubble, textRect = blockRect(block))
                 val overlapArea = occupiedTextRegions.sumOf { occupied ->
                     plan.occupiedTextRect.overlapAreaWith(occupied).toDouble()
                 }.toFloat()
@@ -711,15 +720,30 @@ class RenderedChapterExporter(
             return
         }
         if (plan.style.isLightBackground) {
-            eraseDarkTextPixels(bitmap, plan.cleanupRect, plan.style.cleanupColor, plan.style.referenceLuminance, plan.glyphHeight)
+            eraseDarkTextPixels(
+                bitmap,
+                plan.cleanupRect,
+                plan.textRect,
+                plan.style.cleanupColor,
+                plan.style.referenceLuminance,
+                plan.glyphHeight,
+            )
         } else {
             drawSoftCleanupOverlay(canvas, plan.cleanupRect, plan.style.cleanupColor)
         }
     }
 
+    /**
+     * Wipes the original lettering where no bubble was found. Inside the OCR box ([textRect])
+     * every dark pixel goes, because letters there may overlap the drawing. In the margin
+     * around it only letter-sized marks go: bubble outlines, hair and other lines that run
+     * through the margin (bigger than a letter, or leaving the area) stay, so the cleanup no
+     * longer cuts a white rectangle out of the art.
+     */
     private fun eraseDarkTextPixels(
         bitmap: Bitmap,
         cleanupRect: RectF,
+        textRect: RectF,
         cleanupColor: Int,
         referenceLuminance: Int,
         glyphHeight: Float,
@@ -741,14 +765,78 @@ class RenderedChapterExporter(
         pixels.indices.forEach { index ->
             mask[index] = luminanceOf(pixels[index]) <= darkThreshold
         }
+        val art = artInMargin(mask, width, height, clippedRect, textRect, glyphHeight)
+        for (index in mask.indices) if (art[index]) mask[index] = false
         val radius = (glyphHeight * 0.08f).roundToInt().coerceIn(1, 3)
         var expandedMask = mask
         repeat(radius) { expandedMask = dilateMask(expandedMask, width, height) }
         pixels.indices.forEach { index ->
-            if (expandedMask[index]) pixels[index] = cleanupColor
+            if (expandedMask[index] && !art[index]) pixels[index] = cleanupColor
         }
 
         bitmap.setPixels(pixels, 0, width, clippedRect.left, clippedRect.top, width, height)
+    }
+
+    /**
+     * Dark pixels of [mask] (local to [area]) that belong to drawing rather than lettering and
+     * lie outside [textRect]: shapes taller or wider than a few letters, or reaching the edge
+     * of [area] (they continue beyond it, like a bubble outline).
+     */
+    private fun artInMargin(
+        mask: BooleanArray,
+        width: Int,
+        height: Int,
+        area: Rect,
+        textRect: RectF,
+        glyphHeight: Float,
+    ): BooleanArray {
+        val art = BooleanArray(mask.size)
+        if (textRect.isEmpty) return art
+        val maxHeight = max(glyphHeight, 4f) * LETTER_MAX_HEIGHT_IN_GLYPHS
+        val maxWidth = max(glyphHeight, 4f) * LETTER_MAX_WIDTH_IN_GLYPHS
+        val seen = BooleanArray(mask.size)
+        val queue = IntArray(mask.size)
+        for (start in mask.indices) {
+            if (!mask[start] || seen[start]) continue
+            var head = 0
+            var tail = 0
+            seen[start] = true
+            queue[tail++] = start
+            var minX = width
+            var minY = height
+            var maxX = -1
+            var maxY = -1
+            var reachesEdge = false
+            while (head < tail) {
+                val i = queue[head++]
+                val x = i % width
+                val y = i / width
+                if (x < minX) minX = x
+                if (x > maxX) maxX = x
+                if (y < minY) minY = y
+                if (y > maxY) maxY = y
+                if (x == 0 || y == 0 || x == width - 1 || y == height - 1) reachesEdge = true
+                for (dy in -1..1) for (dx in -1..1) {
+                    val nx = x + dx
+                    val ny = y + dy
+                    if (nx !in 0 until width || ny !in 0 until height) continue
+                    val ni = ny * width + nx
+                    if (mask[ni] && !seen[ni]) {
+                        seen[ni] = true
+                        queue[tail++] = ni
+                    }
+                }
+            }
+            val drawing = reachesEdge || maxY - minY + 1 > maxHeight || maxX - minX + 1 > maxWidth
+            if (!drawing) continue
+            for (k in 0 until tail) {
+                val i = queue[k]
+                val px = area.left + i % width + 0.5f
+                val py = area.top + i / width + 0.5f
+                if (!textRect.contains(px, py)) art[i] = true
+            }
+        }
+        return art
     }
 
     private fun drawSoftCleanupOverlay(
@@ -1215,6 +1303,9 @@ class RenderedChapterExporter(
         return true
     }
 
+    private fun blockRect(block: TranslationBlock): RectF =
+        RectF(block.x, block.y, block.x + block.width, block.y + block.height)
+
     private fun buildCleanupRect(block: TranslationBlock): RectF {
         val padX = max(block.symWidth * 0.6f, PRECISE_MASK_PADDING_PX.toFloat())
         val padY = max(block.symHeight * 0.5f, PRECISE_MASK_PADDING_PX.toFloat())
@@ -1602,6 +1693,8 @@ class RenderedChapterExporter(
         val glyphHeight: Float = 0f,
         /** The white bubble around the text, when found: wiped whole instead of [cleanupRect]. */
         val bubble: Bubble? = null,
+        /** The OCR box itself (no margin): everything dark in it is wiped when there is no bubble. */
+        val textRect: RectF = RectF(),
     )
 
     private data class ExportMetadata(

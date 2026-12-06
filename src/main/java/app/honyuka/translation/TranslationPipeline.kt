@@ -34,6 +34,7 @@ import com.google.mlkit.vision.text.TextRecognition
 import app.honyuka.export.BubbleCache
 import app.honyuka.export.BubbleFinder
 import app.honyuka.export.mergeSameBubble
+import app.honyuka.export.textBoxesOf
 import com.google.mlkit.vision.text.TextRecognizerOptionsInterface
 import com.google.mlkit.vision.text.chinese.ChineseTextRecognizerOptions
 import com.google.mlkit.vision.text.japanese.JapaneseTextRecognizerOptions
@@ -356,7 +357,7 @@ class TranslationPipeline(
             }
         translation.blocks = smartMergeBlocks(translation.blocks, 50, 30, 30)
         // Pieces OCR split out of one speech bubble go to the translator as one sentence.
-        runCatching { BubbleCache(BubbleFinder.luminance(bitmap), width, height) }.getOrNull()?.let { bubbles ->
+        runCatching { BubbleCache(BubbleFinder.luminance(bitmap), width, height, textBoxesOf(translation.blocks)) }.getOrNull()?.let { bubbles ->
             translation.blocks = mergeSameBubble(translation.blocks, bubbles) { upper, lower ->
                 mergeTextBlocks(upper, lower)
             }
