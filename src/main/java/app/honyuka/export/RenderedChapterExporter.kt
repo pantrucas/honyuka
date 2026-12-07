@@ -533,9 +533,14 @@ class RenderedChapterExporter(
     ): List<RenderedBlockPlan> {
         val plans = mutableListOf<RenderedBlockPlan>()
         val occupiedTextRegions = mutableListOf<RectF>()
-        blocks.forEach { block ->
-            val bubble = if (block.look == TranslationBlock.LOOK_OUTLINED) null else bubbles?.of(block)
-            buildCollisionAwarePlan(block, pageWidth, pageHeight, occupiedTextRegions, sampleBitmap, bubble)?.let { plan ->
+        val bubbleOf = blocks.map { block -> if (block.look == TranslationBlock.LOOK_OUTLINED) null else bubbles?.of(block) }
+        blocks.forEachIndexed { index, block ->
+            val bubble = bubbleOf[index]
+            // Other texts sharing this bubble (two joined bubbles): keep out of their spot.
+            val neighbours = if (bubble == null) emptyList() else blocks.indices
+                .filter { it != index && bubbleOf[it] === bubble && blocks[it].translation.isNotBlank() }
+                .map { blockRect(blocks[it]) }
+            buildCollisionAwarePlan(block, pageWidth, pageHeight, occupiedTextRegions, sampleBitmap, bubble, neighbours)?.let { plan ->
                 plans += plan
                 occupiedTextRegions += plan.occupiedTextRect
             }
@@ -550,6 +555,7 @@ class RenderedChapterExporter(
         occupiedTextRegions: List<RectF>,
         sampleBitmap: Bitmap,
         bubble: Bubble? = null,
+        neighbours: List<RectF> = emptyList(),
     ): RenderedBlockPlan? {
         val cleanupRect = buildCleanupRect(block)
         val sampledStyle = sampleRegionStyle(sampleBitmap, cleanupRect)
@@ -563,7 +569,8 @@ class RenderedChapterExporter(
             return cleanupOnlyPlan(cleanupRect, regionStyle, block).copy(bubble = bubble, textRect = blockRect(block))
         }
 
-        val placementRect = bubble?.let { bubblePlacementRect(block, it) } ?: buildPlacementRect(block)
+        val placementRect = bubble?.let { keepClearOf(bubblePlacementRect(block, it), neighbours, block) }
+            ?: buildPlacementRect(block)
         val candidateDeltas = buildCandidateDeltas(
             basePlacementRect = placementRect,
             block = block,
@@ -748,6 +755,30 @@ class RenderedChapterExporter(
             if (current == null || clipped.width() * clipped.height() > current.width() * current.height() * 2f) return clipped
         }
         return best ?: union
+    }
+
+    /**
+     * Cuts [rect] back so it stays off the other texts of the same bubble ([neighbours]): on
+     * each overlap, the side cut that keeps the most room wins. Without it, two texts in joined
+     * bubbles collide and one of them gets shrunk.
+     */
+    private fun keepClearOf(rect: RectF, neighbours: List<RectF>, block: TranslationBlock): RectF {
+        if (neighbours.isEmpty()) return rect
+        val pad = max(3f, originalGlyphHeight(block) * 0.3f)
+        val minArea = block.width * block.height * 0.25f
+        var result = RectF(rect)
+        for (other in neighbours) {
+            if (!RectF.intersects(result, other)) continue
+            val cuts = listOf(
+                RectF(result.left, result.top, min(result.right, other.left - pad), result.bottom),
+                RectF(max(result.left, other.right + pad), result.top, result.right, result.bottom),
+                RectF(result.left, result.top, result.right, min(result.bottom, other.top - pad)),
+                RectF(result.left, max(result.top, other.bottom + pad), result.right, result.bottom),
+            ).filter { it.width() > 0f && it.height() > 0f }
+            val roomiest = cuts.maxByOrNull { it.width() * it.height() } ?: continue
+            if (roomiest.width() * roomiest.height() >= minArea) result = roomiest
+        }
+        return result
     }
 
     /** Repaints the bubble's paper over every letter in it, read by OCR or not. */
