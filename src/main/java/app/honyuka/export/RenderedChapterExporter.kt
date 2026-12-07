@@ -71,6 +71,8 @@ class RenderedChapterExporter(
         /** Dark letters with a white outline: light page right around the box, box not mostly dark. */
         const val DARK_CORE_RING_LUMINANCE = 110
         const val DARK_CORE_MAX_DARK_SHARE = 0.45f
+        /** Colour spread (max - min channel) above which a pixel in a text box is lettering. */
+        const val LETTER_CHROMA = 60
         const val PRECISE_MASK_PADDING_PX = 2
 
         /** Outside the OCR box, dark shapes bigger than this (in letter heights) are drawing, not text. */
@@ -1046,47 +1048,59 @@ class RenderedChapterExporter(
     }
 
     /**
-     * Covers outlined lettering drawn over art (no bubble) without touching the drawing:
-     * only the old letters themselves are repainted, and the new outlined text (with a soft
-     * halo) goes on top. Dark letters with a white outline become white; white letters with
-     * a dark outline take the dark tone of the art around them.
+     * Covers outlined lettering drawn over art (no bubble) without touching the rest of the
+     * drawing. The old text's silhouette (letter fills, their outline and thin outer rim) is
+     * found and repainted: white for black letters with a white outline (a clean white shape
+     * of the old text), or the local tone of the art right around it for white letters, so no
+     * English ghost stays on black. The new outlined text (with a soft halo) goes on top.
      */
     private fun coverOldLetters(bitmap: Bitmap, plan: RenderedBlockPlan) {
         if (plan.textRect.isEmpty) return
         val glyph = max(plan.glyphHeight, 4f)
         val grow = max(3f, glyph * 0.35f)
         val box = RectF(plan.textRect).apply { inset(-grow, -grow) }
-        if (plan.style.darkCore) {
-            paintDarkLetters(bitmap, box, glyph)
-        } else {
-            paintLightLetters(bitmap, box, glyph, plan.style.cleanupColor)
-        }
+        paintOldLetters(bitmap, box, glyph, plan.style.darkCore, plan.style.cleanupColor)
+    }
+
+    private fun chromaOf(color: Int): Int {
+        val r = Color.red(color)
+        val g = Color.green(color)
+        val b = Color.blue(color)
+        return maxOf(r, g, b) - minOf(r, g, b)
     }
 
     /**
-     * Near-white pixels inside [box] become [darkColor], except flat paper (page gutters,
-     * white panels): any spot inside a window of all-light pixels about half a letter wide.
+     * Letter pixels inside [box]: coloured ones (manga art is grey, so colour there is
+     * lettering) and near-white ones that are neither flat paper (any spot inside an
+     * all-light window about half a letter wide) nor thin gaps between screentone dots
+     * (removed by a one-pixel opening). The mask then grows by a few pixels to take the
+     * letters' outline and rim too.
      */
-    private fun paintLightLetters(bitmap: Bitmap, box: RectF, glyph: Float, darkColor: Int) {
+    private fun paintOldLetters(bitmap: Bitmap, box: RectF, glyph: Float, darkCore: Boolean, fallback: Int) {
         val window = max(9, (glyph * 0.45f).roundToInt()) or 1
         val half = window / 2
-        val area = clampRectToBitmap(RectF(box).apply { inset(-window.toFloat(), -window.toFloat()) }, bitmap.width, bitmap.height)
+        val radius = max(4, (glyph * 0.6f).roundToInt())
+        val spread = max(2, (glyph * 0.12f).roundToInt())
+        val margin = (window + radius + spread).toFloat()
+        val area = clampRectToBitmap(RectF(box).apply { inset(-margin, -margin) }, bitmap.width, bitmap.height)
         if (area.isEmpty) return
         val w = area.width()
         val h = area.height()
-        val pixels = IntArray(w * h)
+        if (w < 3 || h < 3) return
+        val n = w * h
+        val pixels = IntArray(n)
         bitmap.getPixels(pixels, 0, w, area.left, area.top, w, h)
-        val light = BooleanArray(pixels.size) { luminanceOf(pixels[it]) >= LIGHT_LETTER_LUMINANCE }
+        val light = BooleanArray(n) { luminanceOf(pixels[it]) >= LIGHT_LETTER_LUMINANCE }
+        val coloured = BooleanArray(n) { chromaOf(pixels[it]) >= LETTER_CHROMA }
 
-        // Integral image of non-light pixels: a window with none of them is paper.
         val stride = w + 1
+        fun sum(table: IntArray, l: Int, t: Int, r: Int, b: Int) =
+            table[b * stride + r] - table[t * stride + r] - table[b * stride + l] + table[t * stride + l]
         val darkSum = IntArray(stride * (h + 1))
         for (y in 0 until h) for (x in 0 until w) {
             darkSum[(y + 1) * stride + x + 1] = (if (light[y * w + x]) 0 else 1) +
                 darkSum[y * stride + x + 1] + darkSum[(y + 1) * stride + x] - darkSum[y * stride + x]
         }
-        fun sum(table: IntArray, l: Int, t: Int, r: Int, b: Int) =
-            table[b * stride + r] - table[t * stride + r] - table[b * stride + l] + table[t * stride + l]
         val coreSum = IntArray(stride * (h + 1))
         for (y in 0 until h) for (x in 0 until w) {
             val core = x >= half && y >= half && x < w - half && y < h - half &&
@@ -1094,8 +1108,13 @@ class RenderedChapterExporter(
             coreSum[(y + 1) * stride + x + 1] = (if (core) 1 else 0) +
                 coreSum[y * stride + x + 1] + coreSum[(y + 1) * stride + x] - coreSum[y * stride + x]
         }
+        val paper = BooleanArray(n)
+        for (y in 0 until h) for (x in 0 until w) {
+            paper[y * w + x] = light[y * w + x] &&
+                sum(coreSum, max(0, x - half), max(0, y - half), min(w, x + half + 1), min(h, y + half + 1)) > 0
+        }
 
-        var changed = false
+        var mask = BooleanArray(n)
         for (y in 0 until h) {
             val py = area.top + y + 0.5f
             if (py < box.top || py > box.bottom) continue
@@ -1103,99 +1122,88 @@ class RenderedChapterExporter(
                 val px = area.left + x + 0.5f
                 if (px < box.left || px > box.right) continue
                 val i = y * w + x
-                if (!light[i]) continue
-                val paper = sum(
-                    coreSum,
-                    max(0, x - half), max(0, y - half), min(w, x + half + 1), min(h, y + half + 1),
-                ) > 0
-                if (paper) continue
-                pixels[i] = darkColor
-                changed = true
+                mask[i] = coloured[i] || (light[i] && !paper[i])
             }
         }
-        if (changed) bitmap.setPixels(pixels, 0, w, area.left, area.top, w, h)
-    }
-
-    /**
-     * Dark letters with a white outline become white. Letters are the dark blobs of letter
-     * size inside [box] once thin lines are cut away (eroded twice): hatching and art lines
-     * either vanish or join bigger shapes that reach the edge. Each blob is then grown back
-     * over the dark pixels it came from, so the whole letter goes.
-     */
-    private fun paintDarkLetters(bitmap: Bitmap, box: RectF, glyph: Float) {
-        val area = clampRectToBitmap(box, bitmap.width, bitmap.height)
-        if (area.isEmpty) return
-        val w = area.width()
-        val h = area.height()
-        if (w < 5 || h < 5) return
-        val pixels = IntArray(w * h)
-        bitmap.getPixels(pixels, 0, w, area.left, area.top, w, h)
-        val dark = BooleanArray(pixels.size) { luminanceOf(pixels[it]) < LIGHT_LETTER_LUMINANCE }
-
-        var eroded = dark
+        // Opening: what doesn't survive one erosion (screentone gaps) is not a letter.
+        val eroded = BooleanArray(n)
+        for (y in 1 until h - 1) for (x in 1 until w - 1) {
+            val i = y * w + x
+            eroded[i] = mask[i] && mask[i - 1] && mask[i + 1] && mask[i - w] && mask[i + w]
+        }
+        var opened = eroded
         repeat(2) {
-            val next = BooleanArray(pixels.size)
+            val next = opened.copyOf()
             for (y in 1 until h - 1) for (x in 1 until w - 1) {
                 val i = y * w + x
-                next[i] = eroded[i] && eroded[i - 1] && eroded[i + 1] && eroded[i - w] && eroded[i + w]
+                if (!opened[i] && mask[i] && (opened[i - 1] || opened[i + 1] || opened[i - w] || opened[i + w])) next[i] = true
             }
-            eroded = next
+            opened = next
         }
-
-        var letters = BooleanArray(pixels.size)
-        val seen = BooleanArray(pixels.size)
-        val queue = IntArray(pixels.size)
-        val maxHeight = glyph * 1.3f
-        val maxWidth = glyph * 1.6f
-        for (start in eroded.indices) {
-            if (!eroded[start] || seen[start]) continue
-            var head = 0
-            var tail = 0
-            seen[start] = true
-            queue[tail++] = start
-            var minX = w
-            var minY = h
-            var maxX = -1
-            var maxY = -1
-            var edge = false
-            while (head < tail) {
-                val i = queue[head++]
-                val x = i % w
-                val y = i / w
-                if (x <= 1 || y <= 1 || x >= w - 2 || y >= h - 2) edge = true
-                if (x < minX) minX = x
-                if (x > maxX) maxX = x
-                if (y < minY) minY = y
-                if (y > maxY) maxY = y
-                for (n in intArrayOf(i - 1, i + 1, i - w, i + w)) {
-                    if (n < 0 || n >= eroded.size || !eroded[n] || seen[n]) continue
-                    seen[n] = true
-                    queue[tail++] = n
-                }
-            }
-            if (edge || maxY - minY > maxHeight || maxX - minX > maxWidth) continue
-            for (k in 0 until tail) letters[queue[k]] = true
-        }
-
-        repeat(3) {
-            val next = letters.copyOf()
+        for (i in 0 until n) if (mask[i] && !opened[i] && !coloured[i]) mask[i] = false
+        // The whole silhouette: fill, black outline and thin outer rim.
+        repeat(spread) {
+            val next = mask.copyOf()
             for (y in 1 until h - 1) for (x in 1 until w - 1) {
                 val i = y * w + x
-                if (!letters[i] && dark[i] && (letters[i - 1] || letters[i + 1] || letters[i - w] || letters[i + w])) {
-                    next[i] = true
-                }
+                if (!mask[i] && !paper[i] && (mask[i - 1] || mask[i + 1] || mask[i - w] || mask[i + w])) next[i] = true
             }
-            letters = next
+            mask = next
         }
 
-        var changed = false
-        for (i in pixels.indices) {
-            if (letters[i]) {
+        if (darkCore) {
+            var changed = false
+            for (i in 0 until n) if (mask[i]) {
                 pixels[i] = Color.WHITE
                 changed = true
             }
+            if (changed) bitmap.setPixels(pixels, 0, w, area.left, area.top, w, h)
+            return
         }
-        if (changed) bitmap.setPixels(pixels, 0, w, area.left, area.top, w, h)
+
+        // Local tone: mean colour of the nearby pixels that are neither letters nor paper.
+        val size = stride * (h + 1)
+        val sumR = IntArray(size)
+        val sumG = IntArray(size)
+        val sumB = IntArray(size)
+        val count = IntArray(size)
+        for (y in 0 until h) for (x in 0 until w) {
+            val i = y * w + x
+            val k = (y + 1) * stride + x + 1
+            val ok = !mask[i] && !paper[i] && !coloured[i]
+            val c = pixels[i]
+            sumR[k] = (if (ok) Color.red(c) else 0) + sumR[k - stride] + sumR[k - 1] - sumR[k - stride - 1]
+            sumG[k] = (if (ok) Color.green(c) else 0) + sumG[k - stride] + sumG[k - 1] - sumG[k - stride - 1]
+            sumB[k] = (if (ok) Color.blue(c) else 0) + sumB[k - stride] + sumB[k - 1] - sumB[k - stride - 1]
+            count[k] = (if (ok) 1 else 0) + count[k - stride] + count[k - 1] - count[k - stride - 1]
+        }
+        val result = pixels.copyOf()
+        var changed = false
+        for (y in 0 until h) for (x in 0 until w) {
+            val i = y * w + x
+            if (!mask[i]) continue
+            var r = radius
+            var l: Int
+            var t: Int
+            var rr: Int
+            var bb: Int
+            var found: Int
+            do {
+                l = max(0, x - r)
+                t = max(0, y - r)
+                rr = min(w, x + r + 1)
+                bb = min(h, y + r + 1)
+                found = sum(count, l, t, rr, bb)
+                r *= 2
+            } while (found == 0 && r <= radius * 4)
+            result[i] = if (found == 0) {
+                fallback
+            } else {
+                Color.rgb(sum(sumR, l, t, rr, bb) / found, sum(sumG, l, t, rr, bb) / found, sum(sumB, l, t, rr, bb) / found)
+            }
+            changed = true
+        }
+        if (changed) bitmap.setPixels(result, 0, w, area.left, area.top, w, h)
     }
 
     /**
