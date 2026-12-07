@@ -1235,7 +1235,7 @@ class RenderedChapterExporter(
         // Never letter bigger than the original text: oversized text spills out of the bubble.
         val originalMaximum = (originalSize * MAX_SIZE_VS_ORIGINAL).roundToInt().coerceAtLeast(minimumSize)
         val maximumSize = max(minimumSize, minOf(pageMaximum, min(width, height), originalMaximum))
-        fun search(floor: Int, hyphenate: Boolean): TextLayoutSpec? {
+        fun search(floor: Int, hyphenate: Boolean, letterCuts: Boolean = false): TextLayoutSpec? {
             var low = floor
             var high = maximumSize
             var best: TextLayoutSpec? = null
@@ -1248,6 +1248,7 @@ class RenderedChapterExporter(
                     textSize = (mid * textScale).coerceAtLeast(minimumSize.toFloat()),
                     style = style,
                     allowHyphenation = hyphenate,
+                    allowLetterCuts = letterCuts,
                 )
                 if (candidate.fits) {
                     best = candidate
@@ -1261,10 +1262,12 @@ class RenderedChapterExporter(
 
         // 1) Whole words only, down to ~60% of the original lettering size.
         // 2) Then allow splitting long words at a syllable with a visible hyphen.
-        // 3) Last resort: hyphenated at the minimum size.
+        // 3) Then also cutting between any letters (JU-LIA-N…), only if syllables can't fit.
+        // 4) Last resort: hyphenated at the minimum size.
         val wholeWordFloor = max(minimumSize, (originalSize * 0.6f).roundToInt()).coerceAtMost(maximumSize)
         return search(wholeWordFloor, hyphenate = false)
             ?: search(minimumSize, hyphenate = true)
+            ?: search(minimumSize, hyphenate = true, letterCuts = true)
             ?: createTextLayoutSpec(
                 text = text,
                 width = width,
@@ -1282,6 +1285,7 @@ class RenderedChapterExporter(
         textSize: Float,
         style: RegionRenderStyle,
         allowHyphenation: Boolean = false,
+        allowLetterCuts: Boolean = true,
     ): TextLayoutSpec {
         val fillPaint = baseTextPaint(
             textSize = textSize,
@@ -1298,7 +1302,7 @@ class RenderedChapterExporter(
         val lineSpacingExtra = max(1f, textSize * 0.18f)
         val usableWidth = max(1, width - ceil(strokePaint.strokeWidth * 2f).toInt())
         val lines = if (allowHyphenation) {
-            wrapText(text, fillPaint, usableWidth, hyphenate = true)
+            wrapText(text, fillPaint, usableWidth, hyphenate = true, letterCuts = allowLetterCuts)
         } else {
             balanceText(text, fillPaint, usableWidth)
         }
@@ -1358,6 +1362,7 @@ class RenderedChapterExporter(
         paint: TextPaint,
         maxWidth: Int,
         hyphenate: Boolean = false,
+        letterCuts: Boolean = true,
     ): List<String> {
         val paragraphs = text
             .split('\n')
@@ -1381,7 +1386,7 @@ class RenderedChapterExporter(
                 }
                 if (hyphenate && paint.measureText(word) > maxWidth) {
                     // Fill the current line with the start of the word, then continue.
-                    val pieces = hyphenateToWidth(word, paint, maxWidth, firstLinePrefix = currentLine)
+                    val pieces = hyphenateToWidth(word, paint, maxWidth, firstLinePrefix = currentLine, letterCuts = letterCuts)
                     pieces.dropLast(1).forEach { wrappedLines += it }
                     currentLine = pieces.last()
                     continue
@@ -1410,6 +1415,7 @@ class RenderedChapterExporter(
         paint: TextPaint,
         maxWidth: Int,
         firstLinePrefix: String,
+        letterCuts: Boolean = true,
     ): List<String> {
         val result = mutableListOf<String>()
         var rest = word
@@ -1425,6 +1431,8 @@ class RenderedChapterExporter(
                     continue
                 }
                 // No syllable break fits: cut by letters as a last resort, still with a hyphen.
+                // Without letterCuts the piece stays too wide, so this text size won't fit.
+                if (!letterCuts) break
                 var end = rest.length - 1
                 while (end > 1 && paint.measureText(rest.substring(0, end) + "-") > maxWidth) end--
                 if (end <= 1) break
