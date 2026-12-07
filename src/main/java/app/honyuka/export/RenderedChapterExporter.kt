@@ -37,6 +37,7 @@ import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
 import kotlin.math.sin
+import kotlin.math.sqrt
 
 class RenderedChapterExporter(
     private val context: Context,
@@ -66,8 +67,7 @@ class RenderedChapterExporter(
         const val LIGHT_LETTER_MARGIN = 0.08f
         const val DARK_ART_LUMINANCE = 90
 
-        /** Outlined lettering: its black outline is darker than this; the fill borrows colours this far around the text. */
-        const val OUTLINE_DARK_LUMINANCE = 110
+        /** The fill under outlined lettering borrows the colours this far around its fade. */
         const val FILL_BORDER_PX = 12f
         const val PRECISE_MASK_PADDING_PX = 2
 
@@ -960,10 +960,9 @@ class RenderedChapterExporter(
     }
 
     /**
-     * Wipes outlined or white lettering drawn over art (no bubble). The letters' thick black
-     * outlines are found (screentone dots and fine hatching are too thin and drop out), widened
-     * over the white letter strokes, and that area is refilled with a smooth blend of the art
-     * around it. No black or grey box is left behind; the new outlined text goes on top.
+     * Wipes outlined or white lettering drawn over art (no bubble): the text box is refilled
+     * with a smooth blend of the art around it, and the edge fades into the art over a band
+     * (rounded corners), so no box shows. The new outlined text goes on top.
      */
     private fun eraseLightLetters(
         bitmap: Bitmap,
@@ -978,34 +977,42 @@ class RenderedChapterExporter(
             intersect(cleanupRect.left - grow, cleanupRect.top - grow, cleanupRect.right + grow, cleanupRect.bottom + grow)
         }
         if (box.isEmpty) return
-        // A border around the box lends its colours to the fill.
-        val area = clampRectToBitmap(RectF(box).apply { inset(-FILL_BORDER_PX, -FILL_BORDER_PX) }, bitmap.width, bitmap.height)
+        val fade = (glyphHeight * 0.5f).coerceIn(8f, 30f)
+        // Beyond the fade, a border lends its colours to the fill.
+        val area = clampRectToBitmap(
+            RectF(box).apply { inset(-(fade + FILL_BORDER_PX), -(fade + FILL_BORDER_PX)) },
+            bitmap.width,
+            bitmap.height,
+        )
         if (area.isEmpty) return
         val width = area.width()
         val height = area.height()
         val pixels = IntArray(width * height)
         bitmap.getPixels(pixels, 0, width, area.left, area.top, width, height)
 
-        var mask = BooleanArray(pixels.size) { luminanceOf(pixels[it]) < OUTLINE_DARK_LUMINANCE }
-        mask = erodeMask(mask, width, height)
-        mask = dilateMask(mask, width, height)
-        val reach = (glyphHeight * 0.12f).roundToInt().coerceIn(2, 10)
-        repeat(reach) { mask = dilateMask(mask, width, height) }
-        var any = false
+        val alpha = FloatArray(pixels.size)
+        val mask = BooleanArray(pixels.size)
         for (y in 0 until height) {
             val py = area.top + y + 0.5f
+            val dy = max(0f, max(box.top - py, py - box.bottom))
             for (x in 0 until width) {
-                val i = y * width + x
                 val px = area.left + x + 0.5f
-                // Everything inside the text box goes (letters without a dark outline too);
-                // around it, only the outlined letters that poke out of the box.
-                if (textRect.contains(px, py)) mask[i] = true
-                if (!mask[i]) continue
-                if (!box.contains(px, py)) mask[i] = false else any = true
+                val dx = max(0f, max(box.left - px, px - box.right))
+                val distance = sqrt(dx * dx + dy * dy)
+                if (distance >= fade) continue
+                val t = 1f - distance / fade
+                val i = y * width + x
+                alpha[i] = t * t * (3f - 2f * t)
+                mask[i] = true
             }
         }
-        if (!any) return
+        val original = pixels.copyOf()
         fillFromSurroundings(pixels, mask, width, height, darkColor)
+        for (i in pixels.indices) {
+            val a = alpha[i]
+            if (a <= 0f || a >= 1f) continue
+            pixels[i] = blendColors(original[i], pixels[i], a)
+        }
         bitmap.setPixels(pixels, 0, width, area.left, area.top, width, height)
     }
 
@@ -1770,35 +1777,6 @@ class RenderedChapterExporter(
         val right = ceil(rect.right).toInt().coerceIn(left, bitmapWidth)
         val bottom = ceil(rect.bottom).toInt().coerceIn(top, bitmapHeight)
         return Rect(left, top, right, bottom)
-    }
-
-    /** A pixel stays set only if all 8 neighbours are set (outside the area counts as set). */
-    private fun erodeMask(
-        mask: BooleanArray,
-        width: Int,
-        height: Int,
-    ): BooleanArray {
-        val shrunk = BooleanArray(mask.size)
-        for (y in 0 until height) {
-            for (x in 0 until width) {
-                var keep = mask[y * width + x]
-                var dy = -1
-                while (keep && dy <= 1) {
-                    for (dx in -1..1) {
-                        val nx = x + dx
-                        val ny = y + dy
-                        if (nx !in 0 until width || ny !in 0 until height) continue
-                        if (!mask[ny * width + nx]) {
-                            keep = false
-                            break
-                        }
-                    }
-                    dy++
-                }
-                shrunk[y * width + x] = keep
-            }
-        }
-        return shrunk
     }
 
     private fun dilateMask(
