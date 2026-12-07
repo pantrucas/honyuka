@@ -252,9 +252,17 @@ class TranslationPipeline(
      * Raw bytes of every page, looked up by the same trimmed leaf name used as the
      * key in [PageTranslation] maps. Used to show Gemini the page it is translating.
      */
-    fun pageImageLoader(chapter: ChapterEntry, chapterDocument: DocumentFile): (String) -> ByteArray? {
-        val pages = loadPages(chapter, chapterDocument).associateBy { it.name }
-        return { name -> pages[name]?.let { page -> runCatching { page.openStream().use { it.readBytes() } }.getOrNull() } }
+    fun pageImageLoader(chapter: ChapterEntry, chapterDocument: DocumentFile): (String) -> ByteArray? =
+        pageImages(chapter, chapterDocument).second
+
+    /** Every page name in reading order, with the same loader as [pageImageLoader]. */
+    fun pageImages(chapter: ChapterEntry, chapterDocument: DocumentFile): Pair<List<String>, (String) -> ByteArray?> {
+        val list = loadPages(chapter, chapterDocument)
+        val pages = list.associateBy { it.name }
+        val loader: (String) -> ByteArray? = { name ->
+            pages[name]?.let { page -> runCatching { page.openStream().use { it.readBytes() } }.getOrNull() }
+        }
+        return list.map { it.name } to loader
     }
 
     private fun loadPages(

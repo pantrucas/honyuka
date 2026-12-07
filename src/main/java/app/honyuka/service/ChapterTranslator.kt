@@ -274,12 +274,13 @@ class ChapterTranslator(private val context: Context) {
     ) {
         val (jsonPath, pagesPath) = storage.claudePaths(chapter, chapterDocument)
         val glossary = storage.readGlossary(chapter.mangaName)
-        // Gridded copies of the pages: Claude places the text the OCR missed by the grid.
+        // Gridded copies of every page (also those where OCR found nothing): Claude places the
+        // text the OCR missed by the grid.
         val gridPath = runCatching {
-            val pageImage = pipeline.pageImageLoader(chapter, chapterDocument)
+            val (allNames, pageImage) = pipeline.pageImages(chapter, chapterDocument)
             val write = storage.startClaudeGrid(chapter)
             var written = 0
-            pageNames.forEach { name ->
+            allNames.ifEmpty { pageNames.toList() }.forEach { name ->
                 val bytes = pageImage(name) ?: return@forEach
                 GridOverlay.render(bytes)?.let { write(name, it); written++ }
             }

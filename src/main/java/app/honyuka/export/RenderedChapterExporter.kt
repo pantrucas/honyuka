@@ -32,6 +32,7 @@ import java.util.zip.ZipFile
 import java.util.zip.ZipOutputStream
 import kotlin.math.ceil
 import kotlin.math.cos
+import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -63,8 +64,11 @@ class RenderedChapterExporter(
         const val LIGHT_LETTER_LUMINANCE = 200
         const val LIGHT_LETTER_MIN_SHARE = 0.12f
         const val LIGHT_LETTER_MARGIN = 0.08f
-        const val LIGHT_LETTER_ERASE_LUMINANCE = 150
         const val DARK_ART_LUMINANCE = 90
+
+        /** Outlined lettering: its black outline is darker than this; the fill borrows colours this far around the text. */
+        const val OUTLINE_DARK_LUMINANCE = 110
+        const val FILL_BORDER_PX = 12f
         const val PRECISE_MASK_PADDING_PX = 2
 
         /** Outside the OCR box, dark shapes bigger than this (in letter heights) are drawing, not text. */
@@ -74,6 +78,9 @@ class RenderedChapterExporter(
         const val BALANCE_WIDTH_STEP_PX = 4
         const val SOFT_OVERLAY_STEPS = 5
         val COLLISION_TEXT_SCALE_FACTORS = floatArrayOf(1f, 0.9f, 0.8f, 0.7f)
+
+        /** Where (as a share of the text box) the box that fits inside a bubble is grown from. */
+        val PLACEMENT_SEED_FRACTIONS = floatArrayOf(0.2f, 0.35f, 0.5f, 0.65f, 0.8f)
 
         /** Translated text is drawn at most this much larger than the original lettering. */
         const val MAX_SIZE_VS_ORIGINAL = 1.12f
@@ -688,31 +695,44 @@ class RenderedChapterExporter(
         // OCR boxes sometimes poke past the bubble's outline (a slanted or spiky edge). Grow from
         // the middle of the text instead, so the box stays inside the bubble and the text does
         // not cover the outline. If that box comes out much smaller than the text, keep the old way.
-        val cx = (block.x + block.width / 2f).roundToInt()
-        val cy = (block.y + block.height / 2f).roundToInt()
-        if (bubble.contains(cx, cy)) {
-            val seed = max(2, (originalGlyphHeight(block) / 2f).roundToInt())
-            val fromMiddle = bubble.growInside(cx - seed, cy - seed, cx + seed, cy + seed)
-            val inner = RectF(fromMiddle[0] + margin, fromMiddle[1] + margin, fromMiddle[2] - margin, fromMiddle[3] - margin)
-            if (inner.width() > 0f && inner.height() > 0f &&
-                inner.width() * inner.height() >= block.width * block.height * 0.4f
-            ) {
-                return inner
+        // Odd shapes (two joined bubbles, a narrow top) give a small box from the very middle,
+        // so try several starting points across the text and keep the roomiest box.
+        val seed = max(2, (originalGlyphHeight(block) / 2f).roundToInt())
+        var best: RectF? = null
+        for (fy in PLACEMENT_SEED_FRACTIONS) {
+            for (fx in PLACEMENT_SEED_FRACTIONS) {
+                val sx = (block.x + block.width * fx).roundToInt()
+                val sy = (block.y + block.height * fy).roundToInt()
+                if (!bubble.contains(sx, sy)) continue
+                val grown = bubble.growInside(sx - seed, sy - seed, sx + seed, sy + seed)
+                val inner = RectF(grown[0] + margin, grown[1] + margin, grown[2] - margin, grown[3] - margin)
+                if (inner.width() <= 0f || inner.height() <= 0f) continue
+                val current = best
+                if (current == null || inner.width() * inner.height() > current.width() * current.height()) best = inner
             }
         }
+        best?.let { inner ->
+            if (inner.width() * inner.height() >= block.width * block.height * 0.25f) return inner
+        }
+        // Old way, but never wider than the bubble: the text box may poke past its outline.
         val grown = bubble.growInside(
             block.x.toInt(),
             block.y.toInt(),
             (block.x + block.width).roundToInt(),
             (block.y + block.height).roundToInt(),
         )
-        val inner = RectF(grown[0] + margin, grown[1] + margin, grown[2] - margin, grown[3] - margin)
-        return RectF(
-            min(inner.left, block.x),
-            min(inner.top, block.y),
-            max(inner.right, block.x + block.width),
-            max(inner.bottom, block.y + block.height),
+        val union = RectF(
+            min(grown[0] + margin, block.x),
+            min(grown[1] + margin, block.y),
+            max(grown[2] - margin, block.x + block.width),
+            max(grown[3] - margin, block.y + block.height),
         )
+        val clipped = RectF(union)
+        if (clipped.intersect(bubble.left + margin, bubble.top + margin, bubble.right - margin, bubble.bottom - margin)) {
+            val current = best
+            if (current == null || clipped.width() * clipped.height() > current.width() * current.height() * 2f) return clipped
+        }
+        return best ?: union
     }
 
     /** Repaints the bubble's paper over every letter in it, read by OCR or not. */
@@ -940,9 +960,10 @@ class RenderedChapterExporter(
     }
 
     /**
-     * Wipes white lettering on dark art: only the light letter strokes (and their soft edges)
-     * inside the text box, slightly widened, are painted with the dark tone, so the art
-     * around stays and no grey box appears. The new white text with its outline goes on top.
+     * Wipes outlined or white lettering drawn over art (no bubble). The letters' thick black
+     * outlines are found (screentone dots and fine hatching are too thin and drop out), widened
+     * over the white letter strokes, and that area is refilled with a smooth blend of the art
+     * around it. No black or grey box is left behind; the new outlined text goes on top.
      */
     private fun eraseLightLetters(
         bitmap: Bitmap,
@@ -956,17 +977,138 @@ class RenderedChapterExporter(
             inset(-grow, -grow)
             intersect(cleanupRect.left - grow, cleanupRect.top - grow, cleanupRect.right + grow, cleanupRect.bottom + grow)
         }
-        val area = clampRectToBitmap(box, bitmap.width, bitmap.height)
+        if (box.isEmpty) return
+        // A border around the box lends its colours to the fill.
+        val area = clampRectToBitmap(RectF(box).apply { inset(-FILL_BORDER_PX, -FILL_BORDER_PX) }, bitmap.width, bitmap.height)
         if (area.isEmpty) return
         val width = area.width()
         val height = area.height()
         val pixels = IntArray(width * height)
         bitmap.getPixels(pixels, 0, width, area.left, area.top, width, height)
-        var mask = BooleanArray(pixels.size) { luminanceOf(pixels[it]) >= LIGHT_LETTER_ERASE_LUMINANCE }
-        val radius = (glyphHeight * 0.1f).roundToInt().coerceIn(1, 4)
-        repeat(radius) { mask = dilateMask(mask, width, height) }
-        for (index in mask.indices) if (mask[index]) pixels[index] = darkColor
+
+        var mask = BooleanArray(pixels.size) { luminanceOf(pixels[it]) < OUTLINE_DARK_LUMINANCE }
+        mask = erodeMask(mask, width, height)
+        mask = dilateMask(mask, width, height)
+        val reach = (glyphHeight * 0.12f).roundToInt().coerceIn(2, 10)
+        repeat(reach) { mask = dilateMask(mask, width, height) }
+        var any = false
+        for (y in 0 until height) {
+            val py = area.top + y + 0.5f
+            for (x in 0 until width) {
+                val i = y * width + x
+                val px = area.left + x + 0.5f
+                // Everything inside the text box goes (letters without a dark outline too);
+                // around it, only the outlined letters that poke out of the box.
+                if (textRect.contains(px, py)) mask[i] = true
+                if (!mask[i]) continue
+                if (!box.contains(px, py)) mask[i] = false else any = true
+            }
+        }
+        if (!any) return
+        fillFromSurroundings(pixels, mask, width, height, darkColor)
         bitmap.setPixels(pixels, 0, width, area.left, area.top, width, height)
+    }
+
+    /**
+     * Replaces the [mask]ed pixels with a smooth blend of the unmasked colours around them
+     * (push-pull: average down to coarser and coarser grids, then blend back up).
+     */
+    private fun fillFromSurroundings(pixels: IntArray, mask: BooleanArray, width: Int, height: Int, fallback: Int) {
+        val widths = ArrayList<Int>()
+        val heights = ArrayList<Int>()
+        val colours = ArrayList<FloatArray>()
+        val weights = ArrayList<FloatArray>()
+        var w = width
+        var h = height
+        var c = FloatArray(w * h * 3)
+        var k = FloatArray(w * h)
+        var known = 0
+        for (i in 0 until w * h) {
+            if (mask[i]) continue
+            val p = pixels[i]
+            k[i] = 1f
+            c[i * 3] = Color.red(p).toFloat()
+            c[i * 3 + 1] = Color.green(p).toFloat()
+            c[i * 3 + 2] = Color.blue(p).toFloat()
+            known++
+        }
+        if (known == 0) {
+            for (i in mask.indices) if (mask[i]) pixels[i] = fallback
+            return
+        }
+        widths += w; heights += h; colours += c; weights += k
+        while (w > 1 || h > 1) {
+            val nw = (w + 1) / 2
+            val nh = (h + 1) / 2
+            val nc = FloatArray(nw * nh * 3)
+            val nk = FloatArray(nw * nh)
+            for (y in 0 until h) {
+                for (x in 0 until w) {
+                    val i = y * w + x
+                    val j = (y / 2) * nw + x / 2
+                    nk[j] += k[i]
+                    nc[j * 3] += c[i * 3]
+                    nc[j * 3 + 1] += c[i * 3 + 1]
+                    nc[j * 3 + 2] += c[i * 3 + 2]
+                }
+            }
+            for (j in 0 until nw * nh) {
+                val s = min(1f, nk[j])
+                if (nk[j] > 0f) {
+                    val f = s / nk[j]
+                    nc[j * 3] *= f
+                    nc[j * 3 + 1] *= f
+                    nc[j * 3 + 2] *= f
+                }
+                nk[j] = s
+            }
+            w = nw; h = nh; c = nc; k = nk
+            widths += w; heights += h; colours += c; weights += k
+        }
+        for (level in colours.size - 2 downTo 0) {
+            val fw = widths[level]
+            val fh = heights[level]
+            val fc = colours[level]
+            val fk = weights[level]
+            val cw = widths[level + 1]
+            val ch = heights[level + 1]
+            val cc = colours[level + 1]
+            val ck = weights[level + 1]
+            for (y in 0 until fh) {
+                val fy = (y - 0.5f) / 2f
+                val y0 = floor(fy).toInt().coerceIn(0, ch - 1)
+                val y1 = min(ch - 1, y0 + 1)
+                val ay = (fy - y0).coerceIn(0f, 1f)
+                for (x in 0 until fw) {
+                    val i = y * fw + x
+                    val t = fk[i]
+                    if (t >= 1f) continue
+                    val fx = (x - 0.5f) / 2f
+                    val x0 = floor(fx).toInt().coerceIn(0, cw - 1)
+                    val x1 = min(cw - 1, x0 + 1)
+                    val ax = (fx - x0).coerceIn(0f, 1f)
+                    for (channel in 0 until 3) {
+                        fun at(xx: Int, yy: Int): Float {
+                            val j = yy * cw + xx
+                            return if (ck[j] > 0f) cc[j * 3 + channel] / ck[j] else 0f
+                        }
+                        val v = (at(x0, y0) * (1 - ax) + at(x1, y0) * ax) * (1 - ay) +
+                            (at(x0, y1) * (1 - ax) + at(x1, y1) * ax) * ay
+                        fc[i * 3 + channel] += (1 - t) * v
+                    }
+                    fk[i] = 1f
+                }
+            }
+        }
+        val filled = colours[0]
+        for (i in mask.indices) {
+            if (!mask[i]) continue
+            pixels[i] = Color.rgb(
+                filled[i * 3].roundToInt().coerceIn(0, 255),
+                filled[i * 3 + 1].roundToInt().coerceIn(0, 255),
+                filled[i * 3 + 2].roundToInt().coerceIn(0, 255),
+            )
+        }
     }
 
     private fun drawSoftCleanupOverlay(
@@ -1628,6 +1770,35 @@ class RenderedChapterExporter(
         val right = ceil(rect.right).toInt().coerceIn(left, bitmapWidth)
         val bottom = ceil(rect.bottom).toInt().coerceIn(top, bitmapHeight)
         return Rect(left, top, right, bottom)
+    }
+
+    /** A pixel stays set only if all 8 neighbours are set (outside the area counts as set). */
+    private fun erodeMask(
+        mask: BooleanArray,
+        width: Int,
+        height: Int,
+    ): BooleanArray {
+        val shrunk = BooleanArray(mask.size)
+        for (y in 0 until height) {
+            for (x in 0 until width) {
+                var keep = mask[y * width + x]
+                var dy = -1
+                while (keep && dy <= 1) {
+                    for (dx in -1..1) {
+                        val nx = x + dx
+                        val ny = y + dy
+                        if (nx !in 0 until width || ny !in 0 until height) continue
+                        if (!mask[ny * width + nx]) {
+                            keep = false
+                            break
+                        }
+                    }
+                    dy++
+                }
+                shrunk[y * width + x] = keep
+            }
+        }
+        return shrunk
     }
 
     private fun dilateMask(
