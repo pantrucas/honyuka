@@ -81,6 +81,58 @@ internal object MihonBackupReader {
         return url to chapters
     }
 
+    /**
+     * Cover link of the manga a download folder belongs to: `downloads/<source> (<LANG>)/<manga>/`.
+     * Backup field 101 lists the sources (1 name, 2 id); a manga has 1 source id, 3 title and
+     * 9 thumbnail URL. Prefers the same source; any source with that title will do otherwise.
+     */
+    fun coverUrl(gzipped: InputStream, sourceFolder: String, mangaFolder: String): String? {
+        val bytes = GZIPInputStream(gzipped).use { it.readBytes() }
+        val sourceNames = HashMap<Long, String>()
+        val candidates = ArrayList<Pair<Long, String>>()
+        val wantedTitle = normalized(mangaFolder)
+        ProtoReader(bytes).forEachField { field, reader ->
+            when (field) {
+                1 -> {
+                    var source = -1L
+                    var title = ""
+                    var thumbnail = ""
+                    ProtoReader(reader.bytes()).forEachField { f, r ->
+                        when (f) {
+                            1 -> source = r.varint()
+                            3 -> title = r.string()
+                            9 -> thumbnail = r.string()
+                            else -> r.skip()
+                        }
+                    }
+                    if (source != 0L && thumbnail.startsWith("http") && normalized(title) == wantedTitle) {
+                        candidates += source to thumbnail
+                    }
+                }
+                101 -> {
+                    var name = ""
+                    var id = -1L
+                    ProtoReader(reader.bytes()).forEachField { f, r ->
+                        when (f) {
+                            1 -> name = r.string()
+                            2 -> id = r.varint()
+                            else -> r.skip()
+                        }
+                    }
+                    if (name.isNotBlank()) sourceNames[id] = name
+                }
+                else -> reader.skip()
+            }
+        }
+        if (candidates.isEmpty()) return null
+        val wantedSource = normalized(sourceFolder.replace(Regex("\\s*\\([^)]*\\)\\s*$"), ""))
+        return candidates.firstOrNull { (id, _) -> sourceNames[id]?.let(::normalized) == wantedSource }?.second
+            ?: candidates.first().second
+    }
+
+    /** Letters and digits only, lower case: download folder names drop characters titles may have. */
+    private fun normalized(text: String): String = text.lowercase().filter { it.isLetterOrDigit() }
+
     /** Returns the slots value when this preference is `remove_after_read_slots`. */
     private fun parsePreference(bytes: ByteArray): Int? {
         var key = ""

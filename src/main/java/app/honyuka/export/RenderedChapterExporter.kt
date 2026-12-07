@@ -162,10 +162,44 @@ class RenderedChapterExporter(
         // Mihon prefers a top-level ComicInfo.xml over the chapter's copy, so keep it
         // pointing at the "(Honyuka)" title (older exports let it copy the original).
         storage.writeLocalMangaFile(chapter, COMIC_INFO_FILE, result.comicInfo.toByteArray(Charsets.UTF_8))
+        updateCover(chapter, result.firstPageBytes)
+    }
+
+    /**
+     * Mihon shows `cover.jpg` in the library. Use the manga's original cover (its link is in
+     * Mihon's backup) and replace the first-page cover older versions made, once per manga:
+     * after that it is left alone, so a cover the user picks in Mihon stays. Without the
+     * original (no backup, no internet), the first page is used until it can be fetched.
+     */
+    private fun updateCover(chapter: ChapterEntry, firstPageBytes: ByteArray?) {
+        val preferences = HonyukaPreferences(context)
+        if (chapter.mangaName in preferences.originalCoverMangas()) return
+        val original = runCatching { storage.originalCoverUrl(chapter)?.let(::downloadImage)?.let(::buildCoverBytes) }
+            .onFailure { Log.w(TAG, "Original cover not available for ${chapter.mangaName}", it) }
+            .getOrNull()
+        if (original != null) {
+            storage.writeLocalMangaFile(chapter, "cover.jpg", original)
+            preferences.markOriginalCover(chapter.mangaName)
+            return
+        }
         if (!storage.hasLocalCover(chapter)) {
-            result.firstPageBytes?.let { pageBytes ->
+            firstPageBytes?.let { pageBytes ->
                 storage.writeLocalMangaFileIfMissing(chapter, "cover.jpg") { buildCoverBytes(pageBytes) }
             }
+        }
+    }
+
+    private fun downloadImage(url: String): ByteArray? {
+        val connection = java.net.URL(url).openConnection() as java.net.HttpURLConnection
+        return try {
+            connection.connectTimeout = 15_000
+            connection.readTimeout = 20_000
+            connection.instanceFollowRedirects = true
+            connection.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/131 Mobile Safari/537.36")
+            if (connection.responseCode !in 200..299) return null
+            connection.inputStream.use { it.readBytes() }.takeIf { it.size > 1024 }
+        } finally {
+            connection.disconnect()
         }
     }
 

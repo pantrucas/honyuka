@@ -231,6 +231,14 @@ class HonyukaStorage(
         return file.renameTo(backupName)
     }
 
+    /** Link to the original cover of [chapter]'s manga, from Mihon's newest automatic backup. */
+    fun originalCoverUrl(chapter: ChapterEntry): String? {
+        val backup = latestMihonBackup() ?: return null
+        return context.contentResolver.openInputStream(backup)?.use { input ->
+            MihonBackupReader.coverUrl(input, chapter.sourceName, chapter.mangaName)
+        }
+    }
+
     /** Newest Mihon automatic backup (the `autobackup` folder (`.tachibk` files)), or null when there is none. */
     fun latestMihonBackup(): Uri? {
         val treeUri = preferences.rootUri() ?: return null
