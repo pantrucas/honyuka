@@ -695,9 +695,19 @@ class RenderedChapterExporter(
         // the middle of the text instead, so the box stays inside the bubble and the text does
         // not cover the outline. If that box comes out much smaller than the text, keep the old way.
         // Odd shapes (two joined bubbles, a narrow top) give a small box from the very middle,
-        // so try several starting points across the text and keep the roomiest box.
-        val seed = max(2, (originalGlyphHeight(block) / 2f).roundToInt())
+        // so try several starting points across the text. Keep the box that best covers this
+        // text's own spot: in two joined bubbles each text then stays in its own half instead
+        // of both landing in the middle.
+        val glyph = originalGlyphHeight(block)
+        val seed = max(2, (glyph / 2f).roundToInt())
+        val own = RectF(block.x - glyph, block.y - glyph, block.x + block.width + glyph, block.y + block.height + glyph)
+        fun fit(rect: RectF): Float {
+            val shared = RectF(rect)
+            val overlap = if (shared.intersect(own)) shared.width() * shared.height() else 0f
+            return 2f * overlap - rect.width() * rect.height()
+        }
         var best: RectF? = null
+        var bestFit = 0f
         for (fy in PLACEMENT_SEED_FRACTIONS) {
             for (fx in PLACEMENT_SEED_FRACTIONS) {
                 val sx = (block.x + block.width * fx).roundToInt()
@@ -706,8 +716,14 @@ class RenderedChapterExporter(
                 val grown = bubble.growInside(sx - seed, sy - seed, sx + seed, sy + seed)
                 val inner = RectF(grown[0] + margin, grown[1] + margin, grown[2] - margin, grown[3] - margin)
                 if (inner.width() <= 0f || inner.height() <= 0f) continue
+                val score = fit(inner)
                 val current = best
-                if (current == null || inner.width() * inner.height() > current.width() * current.height()) best = inner
+                if (current == null || score > bestFit ||
+                    (score == bestFit && inner.width() * inner.height() > current.width() * current.height())
+                ) {
+                    best = inner
+                    bestFit = score
+                }
             }
         }
         best?.let { inner ->
