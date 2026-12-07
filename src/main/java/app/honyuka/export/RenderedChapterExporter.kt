@@ -37,7 +37,6 @@ import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
 import kotlin.math.sin
-import kotlin.math.sqrt
 
 class RenderedChapterExporter(
     private val context: Context,
@@ -67,7 +66,7 @@ class RenderedChapterExporter(
         const val LIGHT_LETTER_MARGIN = 0.08f
         const val DARK_ART_LUMINANCE = 90
 
-        /** The fill under outlined lettering borrows the colours this far around its fade. */
+        /** The fill under outlined lettering borrows the colours this far around its box. */
         const val FILL_BORDER_PX = 12f
         const val PRECISE_MASK_PADDING_PX = 2
 
@@ -960,9 +959,11 @@ class RenderedChapterExporter(
     }
 
     /**
-     * Wipes outlined or white lettering drawn over art (no bubble): the text box is refilled
-     * with a smooth blend of the art around it, and the edge fades into the art over a band
-     * (rounded corners), so no box shows. The new outlined text goes on top.
+     * Wipes outlined or white lettering drawn over art (no bubble): the text box (a little
+     * wider, so letter tips poking out go too) is refilled with a smooth blend of the art
+     * just around it, fading back into the art over a few pixels at its edge so no hard box
+     * shows. Only the box itself changes: a halo outside it would pull in light page margins.
+     * The new outlined text goes on top.
      */
     private fun eraseLightLetters(
         bitmap: Bitmap,
@@ -971,19 +972,14 @@ class RenderedChapterExporter(
         darkColor: Int,
         glyphHeight: Float,
     ) {
-        val grow = max(2f, glyphHeight * 0.25f)
+        val grow = max(3f, glyphHeight * 0.35f)
         val box = RectF(textRect).apply {
             inset(-grow, -grow)
             intersect(cleanupRect.left - grow, cleanupRect.top - grow, cleanupRect.right + grow, cleanupRect.bottom + grow)
         }
         if (box.isEmpty) return
-        val fade = (glyphHeight * 0.5f).coerceIn(8f, 30f)
-        // Beyond the fade, a border lends its colours to the fill.
-        val area = clampRectToBitmap(
-            RectF(box).apply { inset(-(fade + FILL_BORDER_PX), -(fade + FILL_BORDER_PX)) },
-            bitmap.width,
-            bitmap.height,
-        )
+        val fade = max(3f, glyphHeight * 0.15f)
+        val area = clampRectToBitmap(RectF(box).apply { inset(-FILL_BORDER_PX, -FILL_BORDER_PX) }, bitmap.width, bitmap.height)
         if (area.isEmpty) return
         val width = area.width()
         val height = area.height()
@@ -994,13 +990,12 @@ class RenderedChapterExporter(
         val mask = BooleanArray(pixels.size)
         for (y in 0 until height) {
             val py = area.top + y + 0.5f
-            val dy = max(0f, max(box.top - py, py - box.bottom))
+            if (py < box.top || py > box.bottom) continue
             for (x in 0 until width) {
                 val px = area.left + x + 0.5f
-                val dx = max(0f, max(box.left - px, px - box.right))
-                val distance = sqrt(dx * dx + dy * dy)
-                if (distance >= fade) continue
-                val t = 1f - distance / fade
+                if (px < box.left || px > box.right) continue
+                val inside = minOf(px - box.left, box.right - px, py - box.top, box.bottom - py)
+                val t = (inside / fade).coerceIn(0f, 1f)
                 val i = y * width + x
                 alpha[i] = t * t * (3f - 2f * t)
                 mask[i] = true
@@ -1009,9 +1004,9 @@ class RenderedChapterExporter(
         val original = pixels.copyOf()
         fillFromSurroundings(pixels, mask, width, height, darkColor)
         for (i in pixels.indices) {
+            if (!mask[i]) continue
             val a = alpha[i]
-            if (a <= 0f || a >= 1f) continue
-            pixels[i] = blendColors(original[i], pixels[i], a)
+            if (a < 1f) pixels[i] = blendColors(original[i], pixels[i], a)
         }
         bitmap.setPixels(pixels, 0, width, area.left, area.top, width, height)
     }
