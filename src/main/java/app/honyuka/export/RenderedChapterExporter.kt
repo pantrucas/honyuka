@@ -875,7 +875,13 @@ class RenderedChapterExporter(
         referenceLuminance: Int,
         glyphHeight: Float,
     ) {
-        val clippedRect = clampRectToBitmap(cleanupRect, bitmap.width, bitmap.height)
+        // Letters often poke a little past the OCR box (the arms of an E): take at least
+        // 0.6 letter heights around it, or their tips survive as stray marks.
+        val reach = (max(glyphHeight, 4f) * 0.6f).coerceAtMost(40f)
+        val area = RectF(cleanupRect).apply {
+            if (!textRect.isEmpty) union(RectF(textRect).apply { inset(-reach, -reach) })
+        }
+        val clippedRect = clampRectToBitmap(area, bitmap.width, bitmap.height)
         if (clippedRect.isEmpty) return
 
         val width = clippedRect.width()
