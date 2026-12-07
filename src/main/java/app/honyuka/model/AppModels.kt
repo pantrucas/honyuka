@@ -276,6 +276,11 @@ data class TranslationBlock(
      * [MODE_ERASE] = erase only (its words were moved into a neighbouring bubble).
      */
     var mode: String = "",
+    /**
+     * How the original is lettered: "" = normal (dark text, usually in a bubble);
+     * [LOOK_OUTLINED] = light letters on dark art or with a dark outline. Set by Claude.
+     */
+    var look: String = "",
 ) {
     /**
      * True when this bubble still needs a translation. A "translation" that is just
@@ -290,5 +295,6 @@ data class TranslationBlock(
     companion object {
         const val MODE_KEEP = "keep"
         const val MODE_ERASE = "erase"
+        const val LOOK_OUTLINED = "outlined"
     }
 }

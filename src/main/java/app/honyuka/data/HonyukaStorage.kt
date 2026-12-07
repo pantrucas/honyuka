@@ -432,6 +432,35 @@ class HonyukaStorage(
         for (folder in listOf(CLAUDE_REQUESTS, CLAUDE_DONE, CLAUDE_STATUS)) {
             runCatching { claudeDirectory(folder, create = false)?.fastFindFile(name)?.delete() }
         }
+        deleteClaudeGrid(chapter)
+    }
+
+    /** Folder (relative to the storage root) with the gridded page copies of one chapter. */
+    fun claudeGridPath(chapter: ChapterEntry): String =
+        "$CLAUDE_DIR/$CLAUDE_GRID/${claudeFileName(chapter).removeSuffix(".json")}"
+
+    /** Starts an empty grid folder for [chapter] and returns a writer for its pages. */
+    fun startClaudeGrid(chapter: ChapterEntry): (pageName: String, bytes: ByteArray) -> Unit {
+        deleteClaudeGrid(chapter)
+        val grids = requireNotNull(claudeDirectory(CLAUDE_GRID, create = true)) { "Unable to create the Claude folder." }
+        val dir = requireNotNull(grids.createDirectory(claudeFileName(chapter).removeSuffix(".json"))) {
+            "Unable to create the grid folder."
+        }
+        return { pageName, bytes ->
+            val file = requireNotNull(dir.createFile("image/jpeg", "$pageName.jpg")) { "Unable to write a grid page." }
+            context.contentResolver.openOutputStream(file.uri, "wt").use { output ->
+                requireNotNull(output) { "Unable to write a grid page." }
+                output.write(bytes)
+            }
+        }
+    }
+
+    private fun deleteClaudeGrid(chapter: ChapterEntry) {
+        runCatching {
+            claudeDirectory(CLAUDE_GRID, create = false)
+                ?.fastFindFile(claudeFileName(chapter).removeSuffix(".json"))
+                ?.delete()
+        }
     }
 
     private fun claudeDirectory(folder: String, create: Boolean): DocumentFile? {
@@ -601,6 +630,7 @@ class HonyukaStorage(
         const val CLAUDE_REQUESTS = "pedidos"
         const val CLAUDE_DONE = "listos"
         const val CLAUDE_STATUS = "estado"
+        const val CLAUDE_GRID = "grilla"
         private const val TAG = "HonyukaStorage"
         private val SOURCE_LANGUAGE_REGEX = Regex("""\(([A-Za-z]{2,3})(?:-[A-Za-z0-9]+)?\)\s*$""")
         private const val DOWNLOADS_DIR = "downloads"

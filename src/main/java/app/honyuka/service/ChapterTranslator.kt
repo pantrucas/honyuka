@@ -6,6 +6,7 @@ import android.util.Log
 import app.honyuka.data.HonyukaPreferences
 import app.honyuka.data.HonyukaStorage
 import app.honyuka.data.MangaContext
+import app.honyuka.export.GridOverlay
 import app.honyuka.export.RenderedChapterExporter
 import app.honyuka.model.ChapterEntry
 import app.honyuka.model.LocalBackend
@@ -152,7 +153,7 @@ class ChapterTranslator(private val context: Context) {
 
             if (needsTranslation && claude) {
                 onProgress("Sending to Claude", chapter.chapterDisplayName, 0.9f)
-                withContext(Dispatchers.IO) { queueForClaude(chapter, chapterDocument, settings) }
+                withContext(Dispatchers.IO) { queueForClaude(chapter, chapterDocument, settings, translations!!.keys) }
                 return ChapterRunOutcome.SentToClaude
             }
 
@@ -269,17 +270,30 @@ class ChapterTranslator(private val context: Context) {
         chapter: ChapterEntry,
         chapterDocument: androidx.documentfile.provider.DocumentFile,
         settings: TranslationSettings,
+        pageNames: Collection<String>,
     ) {
         val (jsonPath, pagesPath) = storage.claudePaths(chapter, chapterDocument)
         val glossary = storage.readGlossary(chapter.mangaName)
+        // Gridded copies of the pages: Claude places the text the OCR missed by the grid.
+        val gridPath = runCatching {
+            val pageImage = pipeline.pageImageLoader(chapter, chapterDocument)
+            val write = storage.startClaudeGrid(chapter)
+            var written = 0
+            pageNames.forEach { name ->
+                val bytes = pageImage(name) ?: return@forEach
+                GridOverlay.render(bytes)?.let { write(name, it); written++ }
+            }
+            if (written > 0) storage.claudeGridPath(chapter) else null
+        }.onFailure { android.util.Log.w("ChapterTranslator", "No grid pages for Claude", it) }.getOrNull()
         val request = buildJsonObject {
-            put("version", 1)
+            put("version", 2)
             put("clave", chapter.storageKey)
             put("fuente", chapter.sourceName)
             put("manga", chapter.mangaName)
             put("capitulo", chapter.chapterDisplayName)
             put("json", jsonPath)
             put("paginas", pagesPath)
+            if (gridPath != null) put("grilla", gridPath)
             put("modelo", preferences.claudeModel())
             put("esfuerzo", preferences.claudeEffort())
             put("origen", settings.sourceLanguage.label)

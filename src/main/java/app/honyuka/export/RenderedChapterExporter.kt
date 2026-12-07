@@ -58,6 +58,13 @@ class RenderedChapterExporter(
         const val COLLISION_SHIFT_FRACTION = 0.15f
         const val TEXT_COLLISION_PADDING_PX = 6f
         const val LIGHT_REGION_LUMINANCE_THRESHOLD = 220
+
+        /** White lettering on dark art: what counts as a letter pixel, and how much more of it the box needs. */
+        const val LIGHT_LETTER_LUMINANCE = 200
+        const val LIGHT_LETTER_MIN_SHARE = 0.12f
+        const val LIGHT_LETTER_MARGIN = 0.08f
+        const val LIGHT_LETTER_ERASE_LUMINANCE = 150
+        const val DARK_ART_LUMINANCE = 90
         const val PRECISE_MASK_PADDING_PX = 2
 
         /** Outside the OCR box, dark shapes bigger than this (in letter heights) are drawing, not text. */
@@ -493,6 +500,11 @@ class RenderedChapterExporter(
             symWidth = max(a.symWidth, b.symWidth),
             angle = a.angle,
             mode = if (combinedTranslation.isBlank()) TranslationBlock.MODE_ERASE else "",
+            look = if (a.look == TranslationBlock.LOOK_OUTLINED || b.look == TranslationBlock.LOOK_OUTLINED) {
+                TranslationBlock.LOOK_OUTLINED
+            } else {
+                ""
+            },
         )
     }
 
@@ -516,7 +528,7 @@ class RenderedChapterExporter(
         val plans = mutableListOf<RenderedBlockPlan>()
         val occupiedTextRegions = mutableListOf<RectF>()
         blocks.forEach { block ->
-            val bubble = bubbles?.of(block)
+            val bubble = if (block.look == TranslationBlock.LOOK_OUTLINED) null else bubbles?.of(block)
             buildCollisionAwarePlan(block, pageWidth, pageHeight, occupiedTextRegions, sampleBitmap, bubble)?.let { plan ->
                 plans += plan
                 occupiedTextRegions += plan.occupiedTextRect
@@ -534,7 +546,12 @@ class RenderedChapterExporter(
         bubble: Bubble? = null,
     ): RenderedBlockPlan? {
         val cleanupRect = buildCleanupRect(block)
-        val regionStyle = sampleRegionStyle(sampleBitmap, cleanupRect)
+        val sampledStyle = sampleRegionStyle(sampleBitmap, cleanupRect)
+        val lightLetters = bubble == null && (
+            block.look == TranslationBlock.LOOK_OUTLINED ||
+                (!sampledStyle.isLightBackground && hasLightLetters(sampleBitmap, blockRect(block), cleanupRect))
+            )
+        val regionStyle = if (lightLetters) lightLetterStyle(sampleBitmap, cleanupRect, sampledStyle) else sampledStyle
         if (block.translation.isBlank()) {
             // Its words were moved into a neighbouring bubble: erase only.
             return cleanupOnlyPlan(cleanupRect, regionStyle, block).copy(bubble = bubble, textRect = blockRect(block))
@@ -734,7 +751,9 @@ class RenderedChapterExporter(
             paintBubble(bitmap, bubble, paper, protectedRects)
             return
         }
-        if (plan.style.isLightBackground) {
+        if (plan.style.lightLetters) {
+            eraseLightLetters(bitmap, plan.cleanupRect, plan.textRect, plan.style.cleanupColor, plan.glyphHeight)
+        } else if (plan.style.isLightBackground) {
             eraseDarkTextPixels(
                 bitmap,
                 plan.cleanupRect,
@@ -854,6 +873,102 @@ class RenderedChapterExporter(
         return art
     }
 
+    /**
+     * True when the letters inside [textRect] are lighter than the art around them (white
+     * text on a dark panel or with a black outline): the box holds clearly more near-white
+     * pixels than the margin around it.
+     */
+    private fun hasLightLetters(bitmap: Bitmap, textRect: RectF, cleanupRect: RectF): Boolean {
+        val area = clampRectToBitmap(cleanupRect, bitmap.width, bitmap.height)
+        if (area.isEmpty) return false
+        val pixels = IntArray(area.width() * area.height())
+        bitmap.getPixels(pixels, 0, area.width(), area.left, area.top, area.width(), area.height())
+        var inside = 0
+        var insideLight = 0
+        var ring = 0
+        var ringLight = 0
+        for (y in 0 until area.height()) {
+            for (x in 0 until area.width()) {
+                val light = luminanceOf(pixels[y * area.width() + x]) >= LIGHT_LETTER_LUMINANCE
+                if (textRect.contains(area.left + x + 0.5f, area.top + y + 0.5f)) {
+                    inside++
+                    if (light) insideLight++
+                } else {
+                    ring++
+                    if (light) ringLight++
+                }
+            }
+        }
+        if (inside == 0) return false
+        val insideShare = insideLight.toFloat() / inside
+        val ringShare = if (ring == 0) 0f else ringLight.toFloat() / ring
+        return insideShare >= LIGHT_LETTER_MIN_SHARE && insideShare > ringShare + LIGHT_LETTER_MARGIN
+    }
+
+    /** White text with a black outline, wiped with the darkest tone of the art around it. */
+    private fun lightLetterStyle(bitmap: Bitmap, cleanupRect: RectF, sampled: RegionRenderStyle): RegionRenderStyle {
+        val area = clampRectToBitmap(cleanupRect, bitmap.width, bitmap.height)
+        var red = 0L
+        var green = 0L
+        var blue = 0L
+        var count = 0
+        if (!area.isEmpty) {
+            val pixels = IntArray(area.width() * area.height())
+            bitmap.getPixels(pixels, 0, area.width(), area.left, area.top, area.width(), area.height())
+            pixels.forEach { color ->
+                if (luminanceOf(color) < DARK_ART_LUMINANCE) {
+                    red += Color.red(color)
+                    green += Color.green(color)
+                    blue += Color.blue(color)
+                    count++
+                }
+            }
+        }
+        val dark = if (count > 0) {
+            Color.rgb((red / count).toInt(), (green / count).toInt(), (blue / count).toInt())
+        } else {
+            Color.rgb(16, 16, 16)
+        }
+        return sampled.copy(
+            isLightBackground = false,
+            cleanupColor = dark,
+            textColor = Color.WHITE,
+            strokeColor = Color.BLACK,
+            textBackgroundColor = Color.TRANSPARENT,
+            lightLetters = true,
+        )
+    }
+
+    /**
+     * Wipes white lettering on dark art: only the light letter strokes (and their soft edges)
+     * inside the text box, slightly widened, are painted with the dark tone, so the art
+     * around stays and no grey box appears. The new white text with its outline goes on top.
+     */
+    private fun eraseLightLetters(
+        bitmap: Bitmap,
+        cleanupRect: RectF,
+        textRect: RectF,
+        darkColor: Int,
+        glyphHeight: Float,
+    ) {
+        val grow = max(2f, glyphHeight * 0.25f)
+        val box = RectF(textRect).apply {
+            inset(-grow, -grow)
+            intersect(cleanupRect.left - grow, cleanupRect.top - grow, cleanupRect.right + grow, cleanupRect.bottom + grow)
+        }
+        val area = clampRectToBitmap(box, bitmap.width, bitmap.height)
+        if (area.isEmpty) return
+        val width = area.width()
+        val height = area.height()
+        val pixels = IntArray(width * height)
+        bitmap.getPixels(pixels, 0, width, area.left, area.top, width, height)
+        var mask = BooleanArray(pixels.size) { luminanceOf(pixels[it]) >= LIGHT_LETTER_ERASE_LUMINANCE }
+        val radius = (glyphHeight * 0.1f).roundToInt().coerceIn(1, 4)
+        repeat(radius) { mask = dilateMask(mask, width, height) }
+        for (index in mask.indices) if (mask[index]) pixels[index] = darkColor
+        bitmap.setPixels(pixels, 0, width, area.left, area.top, width, height)
+    }
+
     private fun drawSoftCleanupOverlay(
         canvas: Canvas,
         cleanupRect: RectF,
@@ -889,6 +1004,8 @@ class RenderedChapterExporter(
     ) {
         // Inside a bubble the paper was already repainted; an extra box would only cover its outline.
         if (plan.bubble != null) return
+        // White letters with a dark outline read on the art like the original; a box would hide it.
+        if (plan.style.lightLetters) return
         canvas.save()
         canvas.rotate(plan.angle, plan.pivotX, plan.pivotY)
 
@@ -984,7 +1101,7 @@ class RenderedChapterExporter(
         val strokePaint = baseTextPaint(
             textSize = textSize,
             color = style.strokeColor,
-            strokeWidth = max(1f, textSize * 0.08f),
+            strokeWidth = if (style.lightLetters) max(2f, textSize * 0.16f) else max(1f, textSize * 0.08f),
             paintStyle = Paint.Style.STROKE,
         )
         val lineSpacingExtra = max(1f, textSize * 0.18f)
@@ -1689,6 +1806,8 @@ class RenderedChapterExporter(
         val strokeColor: Int,
         val textBackgroundColor: Int,
         val referenceLuminance: Int,
+        /** White letters (often with a black outline) straight on dark art, outside any bubble. */
+        val lightLetters: Boolean = false,
     )
 
     private data class RenderedBlockPlan(
