@@ -205,6 +205,7 @@ data class HonyukaUiState(
     val filterSourcesByLanguage: Boolean = true,
     val googleFallback: Boolean = false,
     val reviewPages: Boolean = true,
+    val narrationBoxes: Boolean = false,
     val claudeModel: String = "claude-opus-5-5",
     val claudeEffort: String = "xhigh",
     /** Claude queue status per chapter file name (see HonyukaStorage.claudeFileName). */

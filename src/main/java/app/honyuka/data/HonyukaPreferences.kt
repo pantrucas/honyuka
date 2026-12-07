@@ -134,6 +134,13 @@ class HonyukaPreferences(context: Context) {
         prefs.edit().putBoolean(KEY_REVIEW_PAGES, enabled).apply()
     }
 
+    /** Text over the art (no bubble) goes in a small white narration box instead of outlined letters. */
+    fun narrationBoxes(): Boolean = prefs.getBoolean(KEY_NARRATION_BOXES, false)
+
+    fun saveNarrationBoxes(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_NARRATION_BOXES, enabled).apply()
+    }
+
     fun saveGoogleFallback(enabled: Boolean) {
         prefs.edit().putBoolean(KEY_GOOGLE_FALLBACK, enabled).apply()
     }
@@ -271,6 +278,7 @@ class HonyukaPreferences(context: Context) {
         const val KEY_FILTER_SOURCES_BY_LANGUAGE = "filter_sources_by_language"
         const val KEY_GOOGLE_FALLBACK = "google_fallback"
         const val KEY_REVIEW_PAGES = "review_pages"
+        const val KEY_NARRATION_BOXES = "narration_boxes"
         const val KEY_AUTO_MANGAS = "auto_translate_mangas"
         const val KEY_CLAUDE_MODEL = "claude_model"
         const val KEY_CLAUDE_EFFORT = "claude_effort"

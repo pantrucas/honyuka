@@ -2,6 +2,7 @@ package app.honyuka.export
 
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.BlurMaskFilter
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
@@ -18,6 +19,7 @@ import android.text.TextPaint
 import androidx.core.content.res.ResourcesCompat
 import androidx.documentfile.provider.DocumentFile
 import app.honyuka.R
+import app.honyuka.data.HonyukaPreferences
 import app.honyuka.data.HonyukaStorage
 import app.honyuka.model.ChapterEntry
 import app.honyuka.model.PageTranslation
@@ -66,8 +68,9 @@ class RenderedChapterExporter(
         const val LIGHT_LETTER_MARGIN = 0.08f
         const val DARK_ART_LUMINANCE = 90
 
-        /** The fill under outlined lettering borrows the colours this far around its box. */
-        const val FILL_BORDER_PX = 12f
+        /** Dark letters with a white outline: light page right around the box, box not mostly dark. */
+        const val DARK_CORE_RING_LUMINANCE = 110
+        const val DARK_CORE_MAX_DARK_SHARE = 0.45f
         const val PRECISE_MASK_PADDING_PX = 2
 
         /** Outside the OCR box, dark shapes bigger than this (in letter heights) are drawing, not text. */
@@ -411,7 +414,8 @@ class RenderedChapterExporter(
                 .filter { it.mode == TranslationBlock.MODE_KEEP || it.needsTranslation() }
                 .map { RectF(it.x - 2f, it.y - 2f, it.x + it.width + 2f, it.y + it.height + 2f) }
             val mergedBlocks = mergeOverlappingRenderBlocks(mergeSameBubbleBlocks(drawableBlocks, bubbles))
-            val renderPlans = buildRenderPlans(mergedBlocks, bitmap.width, bitmap.height, bitmap, bubbles)
+            val narrationBoxes = HonyukaPreferences(context).narrationBoxes()
+            val renderPlans = buildRenderPlans(mergedBlocks, bitmap.width, bitmap.height, bitmap, bubbles, narrationBoxes)
             renderPlans.forEach { plan -> cleanupSourceText(bitmap, canvas, plan, protectedRects) }
             renderPlans.filter { it.hasText }.forEach { plan -> drawTranslationBackground(canvas, plan) }
             renderPlans.filter { it.hasText }.forEach { plan -> drawTranslationText(canvas, plan) }
@@ -530,6 +534,7 @@ class RenderedChapterExporter(
         pageHeight: Int,
         sampleBitmap: Bitmap,
         bubbles: BubbleCache? = null,
+        narrationBoxes: Boolean = false,
     ): List<RenderedBlockPlan> {
         val plans = mutableListOf<RenderedBlockPlan>()
         val occupiedTextRegions = mutableListOf<RectF>()
@@ -540,7 +545,9 @@ class RenderedChapterExporter(
             val neighbours = if (bubble == null) emptyList() else blocks.indices
                 .filter { it != index && bubbleOf[it] === bubble && blocks[it].translation.isNotBlank() }
                 .map { blockRect(blocks[it]) }
-            buildCollisionAwarePlan(block, pageWidth, pageHeight, occupiedTextRegions, sampleBitmap, bubble, neighbours)?.let { plan ->
+            buildCollisionAwarePlan(
+                block, pageWidth, pageHeight, occupiedTextRegions, sampleBitmap, bubble, neighbours, narrationBoxes,
+            )?.let { plan ->
                 plans += plan
                 occupiedTextRegions += plan.occupiedTextRect
             }
@@ -556,6 +563,7 @@ class RenderedChapterExporter(
         sampleBitmap: Bitmap,
         bubble: Bubble? = null,
         neighbours: List<RectF> = emptyList(),
+        narrationBoxes: Boolean = false,
     ): RenderedBlockPlan? {
         val cleanupRect = buildCleanupRect(block)
         val sampledStyle = sampleRegionStyle(sampleBitmap, cleanupRect)
@@ -563,7 +571,11 @@ class RenderedChapterExporter(
             block.look == TranslationBlock.LOOK_OUTLINED ||
                 (!sampledStyle.isLightBackground && hasLightLetters(sampleBitmap, blockRect(block), cleanupRect))
             )
-        val regionStyle = if (lightLetters) lightLetterStyle(sampleBitmap, cleanupRect, sampledStyle) else sampledStyle
+        val regionStyle = if (lightLetters) {
+            lightLetterStyle(sampleBitmap, cleanupRect, sampledStyle, block, narrationBoxes)
+        } else {
+            sampledStyle
+        }
         if (block.translation.isBlank()) {
             // Its words were moved into a neighbouring bubble: erase only.
             return cleanupOnlyPlan(cleanupRect, regionStyle, block).copy(bubble = bubble, textRect = blockRect(block))
@@ -627,12 +639,24 @@ class RenderedChapterExporter(
             occupiedTextRect = RectF(),
             style = style,
             hasText = false,
-            glyphHeight = originalGlyphHeight(block),
+            glyphHeight = glyphHeightFor(block, style),
         )
     }
 
     /** Height of one original capital letter, robust to a tiny first symbol such as "…". */
     private fun originalGlyphHeight(block: TranslationBlock): Float = letterHeight(block)
+
+    /**
+     * Letter height for text over the art: boxes drawn by Claude often hold several lines
+     * with few line breaks, which makes [letterHeight] far too big; the symbol height caps it.
+     */
+    private fun artGlyphHeight(block: TranslationBlock): Float {
+        val estimate = letterHeight(block)
+        return if (block.symHeight > 0f) min(estimate, block.symHeight * 1.5f) else estimate
+    }
+
+    private fun glyphHeightFor(block: TranslationBlock, style: RegionRenderStyle): Float =
+        if (style.lightLetters) artGlyphHeight(block) else originalGlyphHeight(block)
 
     private fun buildBlockPlan(
         block: TranslationBlock,
@@ -654,7 +678,7 @@ class RenderedChapterExporter(
             textScale = textScale,
             style = style,
             pageWidth = pageWidth,
-            originalSize = originalGlyphHeight(block) / FONT_CAP_HEIGHT_RATIO,
+            originalSize = glyphHeightFor(block, style) / FONT_CAP_HEIGHT_RATIO,
         )
         val textX = contentRect.left
         // Centred on the bubble even when the text is taller than it (spills evenly above and
@@ -688,7 +712,8 @@ class RenderedChapterExporter(
             textY = textY,
             occupiedTextRect = occupiedTextRect,
             style = style,
-            glyphHeight = originalGlyphHeight(block),
+            glyphHeight = glyphHeightFor(block, style),
+            glowLayout = buildGlowLayout(textSpec, style),
         )
     }
 
@@ -818,7 +843,7 @@ class RenderedChapterExporter(
             return
         }
         if (plan.style.lightLetters) {
-            eraseLightLetters(bitmap, plan.cleanupRect, plan.textRect, plan.style.cleanupColor, plan.glyphHeight)
+            coverOldLetters(bitmap, plan)
         } else if (plan.style.isLightBackground) {
             eraseDarkTextPixels(
                 bitmap,
@@ -971,8 +996,19 @@ class RenderedChapterExporter(
         return insideShare >= LIGHT_LETTER_MIN_SHARE && insideShare > ringShare + LIGHT_LETTER_MARGIN
     }
 
-    /** White text with a black outline, wiped with the darkest tone of the art around it. */
-    private fun lightLetterStyle(bitmap: Bitmap, cleanupRect: RectF, sampled: RegionRenderStyle): RegionRenderStyle {
+    /**
+     * Outlined text over the art. Keeps the original look (white letters with a black outline,
+     * or black letters with a white one), or a white narration box when [narrationBox] is on.
+     * [RegionRenderStyle.cleanupColor] is the darkest tone of the art around it, used to hide
+     * old white letters.
+     */
+    private fun lightLetterStyle(
+        bitmap: Bitmap,
+        cleanupRect: RectF,
+        sampled: RegionRenderStyle,
+        block: TranslationBlock,
+        narrationBox: Boolean,
+    ): RegionRenderStyle {
         val area = clampRectToBitmap(cleanupRect, bitmap.width, bitmap.height)
         var red = 0L
         var green = 0L
@@ -995,169 +1031,210 @@ class RenderedChapterExporter(
         } else {
             Color.rgb(16, 16, 16)
         }
+        val darkCore = hasDarkCoreLetters(bitmap, blockRect(block), max(artGlyphHeight(block), 4f))
+        val blackText = darkCore || narrationBox
         return sampled.copy(
             isLightBackground = false,
             cleanupColor = dark,
-            textColor = Color.WHITE,
-            strokeColor = Color.BLACK,
-            textBackgroundColor = Color.TRANSPARENT,
+            textColor = if (blackText) Color.BLACK else Color.WHITE,
+            strokeColor = if (blackText) Color.WHITE else Color.BLACK,
+            textBackgroundColor = if (narrationBox) Color.WHITE else Color.TRANSPARENT,
             lightLetters = true,
+            darkCore = darkCore,
+            narrationBox = narrationBox,
         )
     }
 
     /**
-     * Wipes outlined or white lettering drawn over art (no bubble): the text box (a little
-     * wider, so letter tips poking out go too) is refilled with a smooth blend of the art
-     * just around it, fading back into the art over a few pixels at its edge so no hard box
-     * shows. Only the box itself changes: a halo outside it would pull in light page margins.
-     * The new outlined text goes on top.
+     * Covers outlined lettering drawn over art (no bubble) without touching the drawing:
+     * only the old letters themselves are repainted, and the new outlined text (with a soft
+     * halo) goes on top. Dark letters with a white outline become white; white letters with
+     * a dark outline take the dark tone of the art around them.
      */
-    private fun eraseLightLetters(
-        bitmap: Bitmap,
-        cleanupRect: RectF,
-        textRect: RectF,
-        darkColor: Int,
-        glyphHeight: Float,
-    ) {
-        val grow = max(3f, glyphHeight * 0.35f)
-        val box = RectF(textRect).apply {
-            inset(-grow, -grow)
-            intersect(cleanupRect.left - grow, cleanupRect.top - grow, cleanupRect.right + grow, cleanupRect.bottom + grow)
+    private fun coverOldLetters(bitmap: Bitmap, plan: RenderedBlockPlan) {
+        if (plan.textRect.isEmpty) return
+        val glyph = max(plan.glyphHeight, 4f)
+        val grow = max(3f, glyph * 0.35f)
+        val box = RectF(plan.textRect).apply { inset(-grow, -grow) }
+        if (plan.style.darkCore) {
+            paintDarkLetters(bitmap, box, glyph)
+        } else {
+            paintLightLetters(bitmap, box, glyph, plan.style.cleanupColor)
         }
-        if (box.isEmpty) return
-        val fade = max(3f, glyphHeight * 0.15f)
-        val area = clampRectToBitmap(RectF(box).apply { inset(-FILL_BORDER_PX, -FILL_BORDER_PX) }, bitmap.width, bitmap.height)
-        if (area.isEmpty) return
-        val width = area.width()
-        val height = area.height()
-        val pixels = IntArray(width * height)
-        bitmap.getPixels(pixels, 0, width, area.left, area.top, width, height)
-
-        val alpha = FloatArray(pixels.size)
-        val mask = BooleanArray(pixels.size)
-        for (y in 0 until height) {
-            val py = area.top + y + 0.5f
-            if (py < box.top || py > box.bottom) continue
-            for (x in 0 until width) {
-                val px = area.left + x + 0.5f
-                if (px < box.left || px > box.right) continue
-                val inside = minOf(px - box.left, box.right - px, py - box.top, box.bottom - py)
-                val t = (inside / fade).coerceIn(0f, 1f)
-                val i = y * width + x
-                alpha[i] = t * t * (3f - 2f * t)
-                mask[i] = true
-            }
-        }
-        val original = pixels.copyOf()
-        fillFromSurroundings(pixels, mask, width, height, darkColor)
-        for (i in pixels.indices) {
-            if (!mask[i]) continue
-            val a = alpha[i]
-            if (a < 1f) pixels[i] = blendColors(original[i], pixels[i], a)
-        }
-        bitmap.setPixels(pixels, 0, width, area.left, area.top, width, height)
     }
 
     /**
-     * Replaces the [mask]ed pixels with a smooth blend of the unmasked colours around them
-     * (push-pull: average down to coarser and coarser grids, then blend back up).
+     * Near-white pixels inside [box] become [darkColor], except flat paper (page gutters,
+     * white panels): any spot inside a window of all-light pixels about half a letter wide.
      */
-    private fun fillFromSurroundings(pixels: IntArray, mask: BooleanArray, width: Int, height: Int, fallback: Int) {
-        val widths = ArrayList<Int>()
-        val heights = ArrayList<Int>()
-        val colours = ArrayList<FloatArray>()
-        val weights = ArrayList<FloatArray>()
-        var w = width
-        var h = height
-        var c = FloatArray(w * h * 3)
-        var k = FloatArray(w * h)
-        var known = 0
-        for (i in 0 until w * h) {
-            if (mask[i]) continue
-            val p = pixels[i]
-            k[i] = 1f
-            c[i * 3] = Color.red(p).toFloat()
-            c[i * 3 + 1] = Color.green(p).toFloat()
-            c[i * 3 + 2] = Color.blue(p).toFloat()
-            known++
+    private fun paintLightLetters(bitmap: Bitmap, box: RectF, glyph: Float, darkColor: Int) {
+        val window = max(9, (glyph * 0.45f).roundToInt()) or 1
+        val half = window / 2
+        val area = clampRectToBitmap(RectF(box).apply { inset(-window.toFloat(), -window.toFloat()) }, bitmap.width, bitmap.height)
+        if (area.isEmpty) return
+        val w = area.width()
+        val h = area.height()
+        val pixels = IntArray(w * h)
+        bitmap.getPixels(pixels, 0, w, area.left, area.top, w, h)
+        val light = BooleanArray(pixels.size) { luminanceOf(pixels[it]) >= LIGHT_LETTER_LUMINANCE }
+
+        // Integral image of non-light pixels: a window with none of them is paper.
+        val stride = w + 1
+        val darkSum = IntArray(stride * (h + 1))
+        for (y in 0 until h) for (x in 0 until w) {
+            darkSum[(y + 1) * stride + x + 1] = (if (light[y * w + x]) 0 else 1) +
+                darkSum[y * stride + x + 1] + darkSum[(y + 1) * stride + x] - darkSum[y * stride + x]
         }
-        if (known == 0) {
-            for (i in mask.indices) if (mask[i]) pixels[i] = fallback
-            return
+        fun sum(table: IntArray, l: Int, t: Int, r: Int, b: Int) =
+            table[b * stride + r] - table[t * stride + r] - table[b * stride + l] + table[t * stride + l]
+        val coreSum = IntArray(stride * (h + 1))
+        for (y in 0 until h) for (x in 0 until w) {
+            val core = x >= half && y >= half && x < w - half && y < h - half &&
+                sum(darkSum, x - half, y - half, x + half + 1, y + half + 1) == 0
+            coreSum[(y + 1) * stride + x + 1] = (if (core) 1 else 0) +
+                coreSum[y * stride + x + 1] + coreSum[(y + 1) * stride + x] - coreSum[y * stride + x]
         }
-        widths += w; heights += h; colours += c; weights += k
-        while (w > 1 || h > 1) {
-            val nw = (w + 1) / 2
-            val nh = (h + 1) / 2
-            val nc = FloatArray(nw * nh * 3)
-            val nk = FloatArray(nw * nh)
-            for (y in 0 until h) {
-                for (x in 0 until w) {
-                    val i = y * w + x
-                    val j = (y / 2) * nw + x / 2
-                    nk[j] += k[i]
-                    nc[j * 3] += c[i * 3]
-                    nc[j * 3 + 1] += c[i * 3 + 1]
-                    nc[j * 3 + 2] += c[i * 3 + 2]
-                }
-            }
-            for (j in 0 until nw * nh) {
-                val s = min(1f, nk[j])
-                if (nk[j] > 0f) {
-                    val f = s / nk[j]
-                    nc[j * 3] *= f
-                    nc[j * 3 + 1] *= f
-                    nc[j * 3 + 2] *= f
-                }
-                nk[j] = s
-            }
-            w = nw; h = nh; c = nc; k = nk
-            widths += w; heights += h; colours += c; weights += k
-        }
-        for (level in colours.size - 2 downTo 0) {
-            val fw = widths[level]
-            val fh = heights[level]
-            val fc = colours[level]
-            val fk = weights[level]
-            val cw = widths[level + 1]
-            val ch = heights[level + 1]
-            val cc = colours[level + 1]
-            val ck = weights[level + 1]
-            for (y in 0 until fh) {
-                val fy = (y - 0.5f) / 2f
-                val y0 = floor(fy).toInt().coerceIn(0, ch - 1)
-                val y1 = min(ch - 1, y0 + 1)
-                val ay = (fy - y0).coerceIn(0f, 1f)
-                for (x in 0 until fw) {
-                    val i = y * fw + x
-                    val t = fk[i]
-                    if (t >= 1f) continue
-                    val fx = (x - 0.5f) / 2f
-                    val x0 = floor(fx).toInt().coerceIn(0, cw - 1)
-                    val x1 = min(cw - 1, x0 + 1)
-                    val ax = (fx - x0).coerceIn(0f, 1f)
-                    for (channel in 0 until 3) {
-                        fun at(xx: Int, yy: Int): Float {
-                            val j = yy * cw + xx
-                            return if (ck[j] > 0f) cc[j * 3 + channel] / ck[j] else 0f
-                        }
-                        val v = (at(x0, y0) * (1 - ax) + at(x1, y0) * ax) * (1 - ay) +
-                            (at(x0, y1) * (1 - ax) + at(x1, y1) * ax) * ay
-                        fc[i * 3 + channel] += (1 - t) * v
-                    }
-                    fk[i] = 1f
-                }
+
+        var changed = false
+        for (y in 0 until h) {
+            val py = area.top + y + 0.5f
+            if (py < box.top || py > box.bottom) continue
+            for (x in 0 until w) {
+                val px = area.left + x + 0.5f
+                if (px < box.left || px > box.right) continue
+                val i = y * w + x
+                if (!light[i]) continue
+                val paper = sum(
+                    coreSum,
+                    max(0, x - half), max(0, y - half), min(w, x + half + 1), min(h, y + half + 1),
+                ) > 0
+                if (paper) continue
+                pixels[i] = darkColor
+                changed = true
             }
         }
-        val filled = colours[0]
-        for (i in mask.indices) {
-            if (!mask[i]) continue
-            pixels[i] = Color.rgb(
-                filled[i * 3].roundToInt().coerceIn(0, 255),
-                filled[i * 3 + 1].roundToInt().coerceIn(0, 255),
-                filled[i * 3 + 2].roundToInt().coerceIn(0, 255),
-            )
+        if (changed) bitmap.setPixels(pixels, 0, w, area.left, area.top, w, h)
+    }
+
+    /**
+     * Dark letters with a white outline become white. Letters are the dark blobs of letter
+     * size inside [box] once thin lines are cut away (eroded twice): hatching and art lines
+     * either vanish or join bigger shapes that reach the edge. Each blob is then grown back
+     * over the dark pixels it came from, so the whole letter goes.
+     */
+    private fun paintDarkLetters(bitmap: Bitmap, box: RectF, glyph: Float) {
+        val area = clampRectToBitmap(box, bitmap.width, bitmap.height)
+        if (area.isEmpty) return
+        val w = area.width()
+        val h = area.height()
+        if (w < 5 || h < 5) return
+        val pixels = IntArray(w * h)
+        bitmap.getPixels(pixels, 0, w, area.left, area.top, w, h)
+        val dark = BooleanArray(pixels.size) { luminanceOf(pixels[it]) < LIGHT_LETTER_LUMINANCE }
+
+        var eroded = dark
+        repeat(2) {
+            val next = BooleanArray(pixels.size)
+            for (y in 1 until h - 1) for (x in 1 until w - 1) {
+                val i = y * w + x
+                next[i] = eroded[i] && eroded[i - 1] && eroded[i + 1] && eroded[i - w] && eroded[i + w]
+            }
+            eroded = next
         }
+
+        var letters = BooleanArray(pixels.size)
+        val seen = BooleanArray(pixels.size)
+        val queue = IntArray(pixels.size)
+        val maxHeight = glyph * 1.3f
+        val maxWidth = glyph * 1.6f
+        for (start in eroded.indices) {
+            if (!eroded[start] || seen[start]) continue
+            var head = 0
+            var tail = 0
+            seen[start] = true
+            queue[tail++] = start
+            var minX = w
+            var minY = h
+            var maxX = -1
+            var maxY = -1
+            var edge = false
+            while (head < tail) {
+                val i = queue[head++]
+                val x = i % w
+                val y = i / w
+                if (x <= 1 || y <= 1 || x >= w - 2 || y >= h - 2) edge = true
+                if (x < minX) minX = x
+                if (x > maxX) maxX = x
+                if (y < minY) minY = y
+                if (y > maxY) maxY = y
+                for (n in intArrayOf(i - 1, i + 1, i - w, i + w)) {
+                    if (n < 0 || n >= eroded.size || !eroded[n] || seen[n]) continue
+                    seen[n] = true
+                    queue[tail++] = n
+                }
+            }
+            if (edge || maxY - minY > maxHeight || maxX - minX > maxWidth) continue
+            for (k in 0 until tail) letters[queue[k]] = true
+        }
+
+        repeat(3) {
+            val next = letters.copyOf()
+            for (y in 1 until h - 1) for (x in 1 until w - 1) {
+                val i = y * w + x
+                if (!letters[i] && dark[i] && (letters[i - 1] || letters[i + 1] || letters[i - w] || letters[i + w])) {
+                    next[i] = true
+                }
+            }
+            letters = next
+        }
+
+        var changed = false
+        for (i in pixels.indices) {
+            if (letters[i]) {
+                pixels[i] = Color.WHITE
+                changed = true
+            }
+        }
+        if (changed) bitmap.setPixels(pixels, 0, w, area.left, area.top, w, h)
+    }
+
+    /**
+     * True for dark letters with a white outline (rather than white letters with a dark
+     * outline): just outside the text box the page is light (the white outline spills past
+     * it), while the box itself is not mostly dark (that would be white text on a dark band).
+     */
+    private fun hasDarkCoreLetters(bitmap: Bitmap, textRect: RectF, glyph: Float): Boolean {
+        val area = clampRectToBitmap(RectF(textRect).apply { inset(-glyph, -glyph) }, bitmap.width, bitmap.height)
+        if (area.isEmpty) return false
+        val pixels = IntArray(area.width() * area.height())
+        bitmap.getPixels(pixels, 0, area.width(), area.left, area.top, area.width(), area.height())
+        val ringHistogram = IntArray(256)
+        var ring = 0
+        var inside = 0
+        var insideDark = 0
+        for (y in 0 until area.height()) {
+            for (x in 0 until area.width()) {
+                val lum = luminanceOf(pixels[y * area.width() + x]).coerceIn(0, 255)
+                if (textRect.contains(area.left + x + 0.5f, area.top + y + 0.5f)) {
+                    inside++
+                    if (lum < DARK_ART_LUMINANCE) insideDark++
+                } else {
+                    ring++
+                    ringHistogram[lum]++
+                }
+            }
+        }
+        if (inside == 0 || ring == 0) return false
+        var seen = 0
+        var median = 0
+        for (lum in 0..255) {
+            seen += ringHistogram[lum]
+            if (seen * 2 >= ring) {
+                median = lum
+                break
+            }
+        }
+        return median >= DARK_CORE_RING_LUMINANCE && insideDark.toFloat() / inside < DARK_CORE_MAX_DARK_SHARE
     }
 
     private fun drawSoftCleanupOverlay(
@@ -1195,7 +1272,11 @@ class RenderedChapterExporter(
     ) {
         // Inside a bubble the paper was already repainted; an extra box would only cover its outline.
         if (plan.bubble != null) return
-        // White letters with a dark outline read on the art like the original; a box would hide it.
+        if (plan.style.narrationBox) {
+            drawNarrationBox(canvas, plan)
+            return
+        }
+        // Outlined letters read on the art like the original; a box would hide it.
         if (plan.style.lightLetters) return
         canvas.save()
         canvas.rotate(plan.angle, plan.pivotX, plan.pivotY)
@@ -1209,6 +1290,48 @@ class RenderedChapterExporter(
         canvas.restore()
     }
 
+    /**
+     * A white box with a thin black border, as small as it can be: just around the new text
+     * and over the old one.
+     */
+    private fun drawNarrationBox(canvas: Canvas, plan: RenderedBlockPlan) {
+        val textSize = plan.fillLayout.paint.textSize
+        val glyph = max(plan.glyphHeight, 4f)
+        // backgroundRect is the text's own bounds plus max(4, size * 0.18): trim that to a thin margin.
+        val margin = max(3f, textSize * 0.12f)
+        val trim = (max(4f, textSize * 0.18f) - margin).coerceAtLeast(0f)
+        val box = RectF(plan.backgroundRect).apply { inset(trim, trim) }
+        if (!plan.textRect.isEmpty) box.union(RectF(plan.textRect).apply { inset(-glyph * 0.2f, -glyph * 0.2f) })
+        val border = max(2f, textSize * 0.06f)
+        val radius = min(glyph * 0.3f, min(box.width(), box.height()) / 4f)
+        canvas.save()
+        canvas.rotate(plan.angle, plan.pivotX, plan.pivotY)
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            color = Color.WHITE
+        }
+        canvas.drawRoundRect(box, radius, radius, paint)
+        paint.style = Paint.Style.STROKE
+        paint.strokeWidth = border
+        paint.color = Color.BLACK
+        canvas.drawRoundRect(box, radius, radius, paint)
+        canvas.restore()
+    }
+
+    /**
+     * Soft halo in the outline colour under outlined text over the art: hides what is left of
+     * the old letters around the new ones without a hard box.
+     */
+    private fun buildGlowLayout(spec: TextLayoutSpec, style: RegionRenderStyle): StaticLayout? {
+        if (!style.lightLetters || style.narrationBox) return null
+        val size = spec.textSize
+        val paint = baseTextPaint(size, style.strokeColor, size * 0.5f, Paint.Style.FILL_AND_STROKE).apply {
+            alpha = 230
+            maskFilter = BlurMaskFilter(max(1f, size * 0.3f), BlurMaskFilter.Blur.NORMAL)
+        }
+        return createLayout(spec.fillLayout.text.toString(), paint, spec.fillLayout.width, max(1f, size * 0.18f))
+    }
+
     private fun drawTranslationText(
         canvas: Canvas,
         plan: RenderedBlockPlan,
@@ -1216,6 +1339,7 @@ class RenderedChapterExporter(
         canvas.save()
         canvas.rotate(plan.angle, plan.pivotX, plan.pivotY)
         canvas.translate(plan.textX, plan.textY)
+        plan.glowLayout?.draw(canvas)
         plan.strokeLayout.draw(canvas)
         plan.fillLayout.draw(canvas)
         canvas.restore()
@@ -1296,7 +1420,11 @@ class RenderedChapterExporter(
         val strokePaint = baseTextPaint(
             textSize = textSize,
             color = style.strokeColor,
-            strokeWidth = if (style.lightLetters) max(2f, textSize * 0.16f) else max(1f, textSize * 0.08f),
+            strokeWidth = when {
+                style.narrationBox -> max(1f, textSize * 0.06f)
+                style.lightLetters -> max(2f, textSize * 0.22f)
+                else -> max(1f, textSize * 0.08f)
+            },
             paintStyle = Paint.Style.STROKE,
         )
         val lineSpacingExtra = max(1f, textSize * 0.18f)
@@ -2007,6 +2135,10 @@ class RenderedChapterExporter(
         val referenceLuminance: Int,
         /** White letters (often with a black outline) straight on dark art, outside any bubble. */
         val lightLetters: Boolean = false,
+        /** Of [lightLetters]: actually black letters with a white outline. */
+        val darkCore: Boolean = false,
+        /** Of [lightLetters]: drawn in a small white box (setting) instead of on the art. */
+        val narrationBox: Boolean = false,
     )
 
     private data class RenderedBlockPlan(
@@ -2030,6 +2162,8 @@ class RenderedChapterExporter(
         val bubble: Bubble? = null,
         /** The OCR box itself (no margin): everything dark in it is wiped when there is no bubble. */
         val textRect: RectF = RectF(),
+        /** Blurred halo drawn under outlined text over the art. */
+        val glowLayout: StaticLayout? = null,
     )
 
     private data class ExportMetadata(

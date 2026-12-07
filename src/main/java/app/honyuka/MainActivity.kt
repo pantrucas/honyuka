@@ -474,6 +474,19 @@ private fun SettingsScreen(
         }
 
         item {
+            SettingsSection("Texto sin globo", "ナレーション") {
+                SelectableRow(
+                    title = "Usar cuadro de narración",
+                    subtitle = "El texto que va sobre el dibujo sale en un cuadro blanco chico con borde negro. " +
+                        "Si está apagado, la traducción va encima con borde grueso y el dibujo queda intacto. " +
+                        "Se aplica al traducir o al hacer Re-render.",
+                    selected = state.narrationBoxes,
+                    onClick = { viewModel.onNarrationBoxesChanged(!state.narrationBoxes) },
+                )
+            }
+        }
+
+        item {
             SettingsSection("Mihon folder", "ほぞんばしょ") {
                 Text(formatRootSummary(state.rootSummary), style = MaterialTheme.typography.bodyMedium, color = c.textSoft)
                 StatusChip(

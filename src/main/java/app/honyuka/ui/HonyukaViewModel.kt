@@ -70,6 +70,7 @@ class HonyukaViewModel(
             filterSourcesByLanguage = preferences.filterSourcesByLanguage(),
             googleFallback = preferences.googleFallback(),
             reviewPages = preferences.reviewPages(),
+            narrationBoxes = preferences.narrationBoxes(),
             claudeModel = preferences.claudeModel(),
             claudeEffort = preferences.claudeEffort(),
             autoTranslateMangas = preferences.autoTranslateMangas(),
@@ -308,6 +309,11 @@ class HonyukaViewModel(
         preferences.saveFilterSourcesByLanguage(enabled)
         _state.update { it.copy(filterSourcesByLanguage = enabled) }
         refresh()
+    }
+
+    fun onNarrationBoxesChanged(enabled: Boolean) {
+        preferences.saveNarrationBoxes(enabled)
+        _state.update { it.copy(narrationBoxes = enabled) }
     }
 
     fun onReviewPagesChanged(enabled: Boolean) {
